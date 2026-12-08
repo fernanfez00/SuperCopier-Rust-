@@ -2,7 +2,9 @@
 name = "supercopier2-rs"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.76"
 license = "GPL-2.0-or-later"
 
 [dependencies]
+eframe = "=0.28.1"
+rfd = "0.14"

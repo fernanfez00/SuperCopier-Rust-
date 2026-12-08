@@ -1,6 +1,8 @@
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,19 @@ pub enum Collision { Cancel, Skip, Resume, Overwrite, OverwriteIfDifferent, Rena
 #[derive(Clone, Copy, PartialEq)]
 pub enum OnError { Cancel, Skip, Retry, EndOfList }
 
+/// Estado compartido con la interfaz: pausa, cancelación y progreso.
+#[derive(Default)]
+pub struct Control {
+    pub paused: AtomicBool,
+    pub cancel: AtomicBool,
+    pub total: AtomicU64,
+    pub done: AtomicU64,
+    pub current: Mutex<String>,
+    pub errors: Mutex<Vec<String>>,
+}
+
 pub struct Options {
+    pub control: Arc<Control>,
     pub moving: bool,
     pub collision: Collision,
     pub on_error: OnError,
@@ -64,14 +78,14 @@ fn copy_file(item: &Item, o: &Options) -> io::Result<bool> {
         }
         match o.collision {
             Collision::Cancel => return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelado por colisión")),
-            Collision::Skip => return Ok(false),
+            Collision::Skip => { o.control.done.fetch_add(meta.len(), Relaxed); return Ok(false); }
             Collision::Resume => {
-                if old.len() == meta.len() { return Ok(false); }
+                if old.len() == meta.len() { o.control.done.fetch_add(meta.len(), Relaxed); return Ok(false); }
                 if old.len() < meta.len() { offset = old.len(); }
             }
             Collision::Overwrite => {}
             Collision::OverwriteIfDifferent => {
-                if old.len() == meta.len() && old.modified()? == meta.modified()? { return Ok(false); }
+                if old.len() == meta.len() && old.modified()? == meta.modified()? { o.control.done.fetch_add(meta.len(), Relaxed); return Ok(false); }
             }
             Collision::RenameNew => dst = free_name(&dst, "New"),
             Collision::RenameOld => fs::rename(&dst, free_name(&dst, "Old"))?,
@@ -82,17 +96,33 @@ fn copy_file(item: &Item, o: &Options) -> io::Result<bool> {
     input.seek(SeekFrom::Start(offset))?;
     output.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; if o.limit > 0 { 64 * 1024 } else { 1024 * 1024 }];
-    let start = Instant::now();
+    let mut start = Instant::now();
+    o.control.done.fetch_add(offset, Relaxed);
     let mut done = 0u64;
-    loop {
+    let copied = (|| -> io::Result<()> { loop {
+        let pause = Instant::now();
+        while o.control.paused.load(Relaxed) && !o.control.cancel.load(Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        start += pause.elapsed();
+        if o.control.cancel.load(Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelado"));
+        }
         let n = input.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 { return Ok(()); }
         output.write_all(&buf[..n])?;
+        o.control.done.fetch_add(n as u64, Relaxed);
         done += n as u64;
         if o.limit > 0 {
             let wanted = Duration::from_secs_f64(done as f64 / o.limit as f64);
             if let Some(wait) = wanted.checked_sub(start.elapsed()) { thread::sleep(wait); }
         }
+    }})();
+    if let Err(err) = copied {
+        // No dejar archivos a medias (salvo al reanudar).
+        drop(output);
+        if offset == 0 { let _ = fs::remove_file(&dst); }
+        return Err(err);
     }
     output.set_times(FileTimes::new().set_modified(meta.modified()?))?;
     output.sync_all()?;
@@ -100,6 +130,12 @@ fn copy_file(item: &Item, o: &Options) -> io::Result<bool> {
     fs::set_permissions(&dst, meta.permissions())?;
     if o.moving { fs::remove_file(&item.src)?; }
     Ok(true)
+}
+
+fn report(o: &Options, item: &Item, e: &io::Error) {
+    let msg = format!("Error en {}: {e}", item.src.display());
+    eprintln!("{msg}");
+    if let Ok(mut list) = o.control.errors.lock() { list.push(msg); }
 }
 
 /// Devuelve la cantidad de archivos fallidos.
@@ -119,8 +155,11 @@ pub fn run(sources: &[PathBuf], dest: &Path, o: &Options) -> io::Result<usize> {
     let mut failed = 0;
     let mut later = Vec::new();
     let total = files.len();
+    let bytes: u64 = files.iter().filter_map(|f| fs::metadata(&f.src).ok()).map(|m| m.len()).sum();
+    o.control.total.store(bytes, Relaxed);
     for (i, item) in files.into_iter().enumerate() {
         println!("[{}/{}] {}", i + 1, total, item.src.display());
+        if let Ok(mut c) = o.control.current.lock() { *c = item.src.display().to_string(); }
         let mut result = copy_file(&item, o);
         if o.on_error == OnError::Retry {
             for _ in 0..3 {
@@ -131,13 +170,14 @@ pub fn run(sources: &[PathBuf], dest: &Path, o: &Options) -> io::Result<usize> {
         }
         if let Err(e) = result {
             if e.kind() == io::ErrorKind::Interrupted || o.on_error == OnError::Cancel { return Err(e); }
-            eprintln!("Error en {}: {e}", item.src.display());
+            report(o, &item, &e);
             if o.on_error == OnError::EndOfList { later.push(item); } else { failed += 1; }
         }
     }
     for item in later {
         if let Err(e) = copy_file(&item, o) {
-            eprintln!("Error en {}: {e}", item.src.display());
+            if o.control.cancel.load(Relaxed) { return Err(e); }
+            report(o, &item, &e);
             failed += 1;
         }
     }

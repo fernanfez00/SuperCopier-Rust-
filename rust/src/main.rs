@@ -42,7 +42,7 @@ fn interactive() {
             "6" => Collision::RenameOld,
             _ => Collision::Skip,
         };
-        let o = Options { moving, collision, on_error: OnError::Skip, limit: 0 };
+        let o = Options { control: Default::default(), moving, collision, on_error: OnError::Skip, limit: 0 };
         match run(&[source], &dest, &o) {
             Ok(0) => println!("Terminado.\n"),
             Ok(n) => println!("Terminado con {n} error(es).\n"),
@@ -62,7 +62,7 @@ fn main() {
         Some("move") => true,
         _ => usage(),
     };
-    let mut o = Options { moving, collision: Collision::Skip, on_error: OnError::Skip, limit: 0 };
+    let mut o = Options { control: Default::default(), moving, collision: Collision::Skip, on_error: OnError::Skip, limit: 0 };
     let mut paths: Vec<PathBuf> = Vec::new();
     for arg in args {
         match arg.to_str() {
