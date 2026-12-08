@@ -112,6 +112,7 @@ pub enum CollisionPolicy {
     AutoRename,        // Renombrar automáticamente (ej. "archivo (1).txt")
     Resume,            // Completar un destino parcial
     RenameOld,         // Renombrar el archivo existente
+    OverwriteIfDifferent, // Si cambia el tamaño o la fecha
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +285,8 @@ impl FlowControl {
 // ============================================================================
 
 pub struct SuperCopierEngine {
+    /// Respuesta "siempre" elegida para esta copia.
+    pub always: Arc<Mutex<Option<CollisionPolicy>>>,
     pub queue: Arc<Mutex<VecDeque<FileTask>>>,
     pub stats: Arc<TransferStats>,
     flow: Arc<FlowControl>,
@@ -297,6 +300,7 @@ impl SuperCopierEngine {
     pub fn new(mode: CopyMode) -> Self {
         Self {
             queue: Arc::default(),
+            always: Arc::default(),
             stats: Arc::new(TransferStats::new()),
             flow: Arc::new(FlowControl::new()),
             buffer_size: DEFAULT_BUFFER_SIZE,
@@ -360,6 +364,7 @@ impl SuperCopierEngine {
     ) -> Receiver<EngineEvent> {
         let (event_tx, event_rx) = mpsc::channel();
         let shared = Arc::clone(&self.queue);
+        let always = Arc::clone(&self.always);
         // Ocupado desde ya, para no lanzar dos motores seguidos.
         self.stats.set_state(EngineState::Scanning);
         let stats = Arc::clone(&self.stats);
@@ -485,10 +490,12 @@ impl SuperCopierEngine {
                 }
 
                 // Resolución de colisiones si el destino ya existe
+                let chosen = *always.lock().unwrap();
                 let (final_dest, mut resume) = match Self::resolve_collision(
                     &task.source,
                     &task.destination,
-                    collision_policy,
+                    // La elección "siempre" manda sobre la opción general.
+                    chosen.unwrap_or(collision_policy),
                     &event_tx,
                 ) {
                     Some(path) => path,
@@ -826,6 +833,12 @@ impl SuperCopierEngine {
                 let need = fs::metadata(src).ok()?.len();
                 if have == need { None } else { Some((dst.to_path_buf(), have < need)) }
             }
+            CollisionPolicy::OverwriteIfDifferent => {
+                let a = fs::metadata(src).ok()?;
+                let b = fs::metadata(dst).ok()?;
+                if a.len() == b.len() && a.modified().ok()? == b.modified().ok()? { None }
+                else { Some((dst.to_path_buf(), false)) }
+            }
             CollisionPolicy::RenameOld => {
                 // Nunca renombrar el propio origen.
                 if fs::canonicalize(src).ok()? == fs::canonicalize(dst).ok()? { return None; }
@@ -930,6 +943,7 @@ fn policies() -> (CollisionPolicy, ErrorPolicy) {
         4 => CollisionPolicy::AutoRename,
         5 => CollisionPolicy::Resume,
         6 => CollisionPolicy::RenameOld,
+        7 => CollisionPolicy::OverwriteIfDifferent,
         _ => CollisionPolicy::Ask,
     };
     let error = match c.on_error {
@@ -1687,7 +1701,7 @@ impl eframe::App for SuperCopierApp {
             let (mut open, mut close) = (true, false);
             egui::Window::new("Configuración").open(&mut open).collapsible(false).show(ctx, |ui| {
                 ui.label("Si el archivo ya existe:");
-                for (i, text) in ["Preguntar", "Sobrescribir", "Si es más nuevo", "Omitir", "Renombrar", "Reanudar", "Renombrar viejo"].iter().enumerate() {
+                for (i, text) in ["Preguntar", "Sobrescribir", "Si es más nuevo", "Omitir", "Renombrar", "Reanudar", "Renombrar viejo", "Reemplazar si es diferente"].iter().enumerate() {
                     ui.radio_value(&mut c.collision, i as u8, *text);
                 }
                 ui.label("Si hay un error:");
@@ -2283,7 +2297,25 @@ impl eframe::App for SuperCopierApp {
                                                             .send(CollisionPolicy::AutoRename);
                                                         resolved_indices.push(idx);
                                                     }
-                                                    for (text, policy) in [("Reanudar", CollisionPolicy::Resume), ("Renombrar viejo", CollisionPolicy::RenameOld)] {
+                                                    ui.menu_button("Siempre…", |ui| {
+                                                        for (text, policy) in [
+                                                            ("Saltar siempre", CollisionPolicy::Skip),
+                                                            ("Renombrar siempre", CollisionPolicy::AutoRename),
+                                                            ("Renombrar viejo siempre", CollisionPolicy::RenameOld),
+                                                            ("Reemplazar siempre", CollisionPolicy::Overwrite),
+                                                            ("Reemplazar si es diferente", CollisionPolicy::OverwriteIfDifferent),
+                                                            ("Reemplazar si es más nuevo", CollisionPolicy::OverwriteIfNewer),
+                                                            ("Reanudar siempre", CollisionPolicy::Resume),
+                                                        ] {
+                                                            if ui.button(text).clicked() {
+                                                                *s.engine.always.lock().unwrap() = Some(policy);
+                                                                let _ = conflict.responder.send(policy);
+                                                                resolved_indices.push(idx);
+                                                                ui.close_menu();
+                                                            }
+                                                        }
+                                                    });
+                                                    for (text, policy) in [("Reanudar", CollisionPolicy::Resume), ("Renombrar viejo", CollisionPolicy::RenameOld), ("Si es diferente", CollisionPolicy::OverwriteIfDifferent)] {
                                                         if ui.small_button(text).clicked() {
                                                             let _ = conflict.responder.send(policy);
                                                             resolved_indices.push(idx);

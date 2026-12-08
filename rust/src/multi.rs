@@ -1,5 +1,5 @@
 //! Una ventana por copia, que se puede volver a juntar en la principal.
-use super::{filelist, format_bytes, CollisionPolicy, CopyMode, CopySession, EngineState};
+use super::{filelist, format_bytes, FluentPalette, SuperCopierApp, CollisionPolicy, CopyMode, CopySession, EngineState};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -69,24 +69,41 @@ pub fn floating(ctx: &egui::Context, s: &mut CopySession) {
     let percent = s.engine.stats.global_progress();
     let builder = egui::ViewportBuilder::default()
         .with_title(format!("{} — {percent:.0}%", s.client_ticket_name))
-        .with_inner_size([380.0, 150.0]);
+        .with_inner_size([420.0, 175.0]);
     let mut keep = true;
     ctx.show_viewport_immediate(id, builder, |ctx, _| {
         if ctx.input(|i| i.viewport().close_requested()) { keep = false; }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let state = s.engine.stats.get_state();
-            ui.add(egui::Label::new(s.current_file_name.as_str()).truncate());
-            ui.add(egui::ProgressBar::new(percent as f32 / 100.0).show_percentage());
-            ui.label(format!("{} de {}",
-                format_bytes(s.engine.stats.bytes_transferred.load(Relaxed)),
-                format_bytes(s.engine.stats.total_bytes.load(Relaxed))));
+        let window = egui::Frame::new().fill(FluentPalette::BG_WINDOW).inner_margin(egui::Margin::same(8));
+        egui::CentralPanel::default().frame(window).show(ctx, |ui| {
+            let stats = s.engine.stats.clone();
+            let state = stats.get_state();
+            let card = egui::Frame::new()
+                .fill(egui::Color32::from_rgb(40, 45, 55))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8));
+            card.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{percent:.0}%")).size(20.0).strong());
+                    ui.add(egui::Label::new(egui::RichText::new(s.current_file_name.as_str()).strong()).truncate());
+                });
+                ui.add(egui::Label::new(egui::RichText::new(format!("A: {}", s.dest_folder_input)).weak()).truncate());
+                SuperCopierApp::draw_fluent_progress_bar(ui, percent as f32 / 100.0, 9.0, true);
+                let size = stats.current_file_size.load(Relaxed).max(1);
+                let file = stats.current_file_bytes.load(Relaxed) as f32 / size as f32;
+                SuperCopierApp::draw_fluent_progress_bar(ui, file, 4.0, false);
+                ui.label(format!("{} de {}  •  {}/s",
+                    format_bytes(stats.bytes_transferred.load(Relaxed)),
+                    format_bytes(stats.total_bytes.load(Relaxed)),
+                    format_bytes(stats.speed_bytes_per_sec.load(Relaxed))));
+            });
             ui.horizontal(|ui| {
                 let paused = state == EngineState::Paused;
-                if ui.button(if paused { "Reanudar" } else { "Pausar" }).clicked() {
+                let main = egui::Button::new(if paused { "▶ Reanudar" } else { "⏸ Pausar" }).fill(FluentPalette::ACCENT_BLUE);
+                if ui.add(main).clicked() {
                     if paused { s.engine.resume() } else { s.engine.pause() }
                 }
-                if ui.button("Omitir").clicked() { s.engine.skip_current(); }
-                if ui.button("Cancelar").clicked() {
+                if ui.button("⏭ Omitir").clicked() { s.engine.skip_current(); }
+                if ui.button("✖ Cancelar").clicked() {
                     s.engine.cancel();
                     s.conflicts.clear();
                 }
@@ -100,8 +117,16 @@ pub fn floating(ctx: &egui::Context, s: &mut CopySession) {
                 }
             }
             if let Some(c) = s.conflicts.first() {
+                if ctx.screen_rect().height() < 260.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 290.0)));
+                }
                 ui.label(format!("Ya existe: {}", c.destination.display()));
                 let mut chosen = None;
+                // Se recuerda la casilla mientras la ventana siga abierta.
+                let key = egui::Id::new(("siempre", s.id));
+                let mut all = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+                ui.checkbox(&mut all, "Siempre (aplicar a todos)");
+                ui.data_mut(|d| d.insert_temp(key, all));
                 ui.horizontal_wrapped(|ui| {
                     for (text, policy) in [
                         ("Omitir archivo", CollisionPolicy::Skip),
@@ -109,11 +134,13 @@ pub fn floating(ctx: &egui::Context, s: &mut CopySession) {
                         ("Renombrar", CollisionPolicy::AutoRename),
                         ("Reanudar archivo", CollisionPolicy::Resume),
                         ("Renombrar viejo", CollisionPolicy::RenameOld),
+                        ("Si es diferente", CollisionPolicy::OverwriteIfDifferent),
                     ] {
                         if ui.button(text).clicked() { chosen = Some(policy); }
                     }
                 });
                 if let Some(policy) = chosen {
+                    if all { *s.engine.always.lock().unwrap() = Some(policy); }
                     let _ = s.conflicts.remove(0).responder.send(policy);
                 }
             }
@@ -121,8 +148,8 @@ pub fn floating(ctx: &egui::Context, s: &mut CopySession) {
                 egui::ScrollArea::vertical().show(ui, |ui| filelist::queue_ui(ui, s));
             });
             if header.header_response.clicked() {
-                let height = if header.openness < 0.5 { 360.0 } else { 150.0 };
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, height)));
+                let height = if header.openness < 0.5 { 390.0 } else { 175.0 };
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, height)));
             }
         });
     });

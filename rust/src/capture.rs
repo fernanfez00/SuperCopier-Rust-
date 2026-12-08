@@ -11,6 +11,32 @@ pub fn is_on() -> bool {
     flag().map_or(false, |f| f.exists())
 }
 
+/// Registra la extensión de arrastrar y soltar (solo para el usuario actual).
+fn drop_handler(on: bool) -> std::io::Result<()> {
+    const ID: &str = "{7B1E5C2A-9D34-4F6B-A8C1-2E5D90B47F13}";
+    let dll = std::env::current_exe()?.with_file_name("sc2drop.dll");
+    let class = format!(r"HKCU\Software\Classes\CLSID\{ID}");
+    let handlers = ["Directory", "Drive"]
+        .map(|k| format!(r"HKCU\Software\Classes\{k}\shellex\DragDropHandlers\SuperCopier2"));
+    if !on {
+        for key in handlers.iter().chain([&class]) {
+            hidden("reg").args(["delete", key.as_str(), "/f"]).status()?;
+        }
+        return Ok(());
+    }
+    if !dll.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Falta sc2drop.dll junto al programa"));
+    }
+    let server = format!(r"{class}\InprocServer32");
+    let path = dll.to_string_lossy().into_owned();
+    hidden("reg").args(["add", server.as_str(), "/ve", "/d", path.as_str(), "/f"]).status()?;
+    hidden("reg").args(["add", server.as_str(), "/v", "ThreadingModel", "/d", "Apartment", "/f"]).status()?;
+    for key in &handlers {
+        hidden("reg").args(["add", key.as_str(), "/ve", "/d", ID, "/f"]).status()?;
+    }
+    Ok(())
+}
+
 pub fn set(on: bool) -> std::io::Result<()> {
     let file = flag().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "sin APPDATA"))?;
     let exe = std::env::current_exe()?;
@@ -31,7 +57,7 @@ pub fn set(on: bool) -> std::io::Result<()> {
         hidden("reg").args(["delete", key, "/v", "SuperCopier2", "/f"]).status()?;
         hidden("reg").args(["delete", r"HKCU\Software\Classes\Directory\Background\shell\SuperCopier2Paste", "/f"]).status()?;
     }
-    Ok(())
+    drop_handler(on)
 }
 
 /// Registro para diagnosticar: %APPDATA%\SuperCopier2\capture.log
