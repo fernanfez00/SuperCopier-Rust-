@@ -11,6 +11,8 @@
 
 #[path = "../pascal.rs"]
 mod pascal;
+#[path = "../filelist.rs"]
+mod filelist;
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
@@ -276,6 +278,7 @@ impl FlowControl {
 // ============================================================================
 
 pub struct SuperCopierEngine {
+    pub queue: Arc<Mutex<VecDeque<FileTask>>>,
     pub stats: Arc<TransferStats>,
     flow: Arc<FlowControl>,
     buffer_size: usize,
@@ -287,6 +290,7 @@ pub struct SuperCopierEngine {
 impl SuperCopierEngine {
     pub fn new(mode: CopyMode) -> Self {
         Self {
+            queue: Arc::default(),
             stats: Arc::new(TransferStats::new()),
             flow: Arc::new(FlowControl::new()),
             buffer_size: DEFAULT_BUFFER_SIZE,
@@ -349,6 +353,9 @@ impl SuperCopierEngine {
         dest_dir: PathBuf,
     ) -> Receiver<EngineEvent> {
         let (event_tx, event_rx) = mpsc::channel();
+        let shared = Arc::clone(&self.queue);
+        // Ocupado desde ya, para no lanzar dos motores seguidos.
+        self.stats.set_state(EngineState::Scanning);
         let stats = Arc::clone(&self.stats);
         let flow = Arc::clone(&self.flow);
         let buffer_size = self.buffer_size;
@@ -395,6 +402,12 @@ impl SuperCopierEngine {
                 }
             }
 
+            {
+                let mut list = shared.lock().unwrap();
+                list.extend(queue);
+                total_bytes = list.iter().map(|t| t.size).sum();
+                total_files = list.iter().filter(|t| !t.is_dir).count();
+            }
             stats.total_bytes.store(total_bytes, Ordering::SeqCst);
             stats.total_files.store(total_files as u64, Ordering::SeqCst);
             let _ = event_tx.send(EngineEvent::ScanCompleted {
@@ -437,7 +450,10 @@ impl SuperCopierEngine {
             let mut last_speed_check = Instant::now();
             let mut bytes_since_last_check = 0u64;
 
-            while let Some(task) = queue.pop_front() {
+            loop {
+                // El candado se suelta antes de copiar para poder editar la lista.
+                let next = shared.lock().unwrap().pop_front();
+                let Some(task) = next else { break };
                 if !flow.wait_if_paused(&stats) {
                     break;
                 }
@@ -1052,6 +1068,10 @@ impl CopySession {
             done_action: DoneAction::KeepAwake,
             was_running: false,
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self.engine.stats.get_state(), EngineState::Scanning | EngineState::Running | EngineState::Paused)
     }
 
     /// Añade archivos arrastrados (Drag & Drop) y arranca el motor si estaba inactivo.
@@ -2055,7 +2075,7 @@ impl eframe::App for SuperCopierApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 16.0;
 
-                                let q_label = format!("Cola ({})", s.queued_items.len());
+                                let q_label = format!("Cola ({})", s.engine.queue.lock().unwrap().iter().filter(|t| !t.is_dir).count());
                                 if ui
                                     .selectable_label(
                                         self.active_tab == BottomTab::Queue,
@@ -2161,40 +2181,7 @@ impl eframe::App for SuperCopierApp {
                             egui::ScrollArea::vertical()
                                 .max_height(120.0)
                                 .show(ui, |ui| match self.active_tab {
-                                    BottomTab::Queue => {
-                                        if s.queued_items.is_empty() {
-                                            ui.label(
-                                                RichText::new("Arrastra archivos o carpetas aquí para iniciar la copia.")
-                                                    .color(FluentPalette::TEXT_SECONDARY),
-                                            );
-                                        }
-                                        for item in &s.queued_items {
-                                            ui.horizontal(|ui| {
-                                                ui.label("📄");
-                                                ui.label(
-                                                    RichText::new(&item.name)
-                                                        .color(FluentPalette::TEXT_PRIMARY),
-                                                );
-                                                ui.with_layout(
-                                                    EguiLayout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(&item.status)
-                                                                .color(FluentPalette::TEXT_SECONDARY)
-                                                                .size(12.0),
-                                                        );
-                                                        ui.add_space(24.0);
-                                                        ui.label(
-                                                            RichText::new(format_bytes(item.size))
-                                                                .color(FluentPalette::TEXT_SECONDARY)
-                                                                .size(12.0),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(3.0);
-                                        }
-                                    }
+                                    BottomTab::Queue => filelist::queue_ui(ui, s),
                                     BottomTab::Completed => {
                                         for item in &s.completed_items {
                                             ui.horizontal(|ui| {
