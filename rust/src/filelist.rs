@@ -45,8 +45,8 @@ fn load(s: &mut CopySession) -> std::io::Result<()> {
     } else {
         let mode: CopyMode = s.copy_mode;
         let engine = Arc::new(SuperCopierEngine::new(mode)
-            .with_collision_policy(super::CollisionPolicy::Ask)
-            .with_error_policy(super::ErrorPolicy::Skip));
+            .with_collision_policy(super::policies().0)
+            .with_error_policy(super::policies().1));
         engine.set_speed_limit(s.speed_limit.bytes_per_sec());
         engine.queue.lock().unwrap().extend(tasks);
         s.event_rx = Some(engine.start(Vec::new(), PathBuf::new()));

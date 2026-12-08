@@ -515,6 +515,7 @@ impl SuperCopierEngine {
                 });
 
                 // Bucle de reintento por archivo en caso de error de E/S
+                let mut attempts = 0;
                 loop {
                     match Self::transfer_single_file(
                         &task.source,
@@ -556,6 +557,13 @@ impl SuperCopierEngine {
                             );
                             match action {
                                 ErrorPolicy::Retry => {
+                                    attempts += 1;
+                                    if attempts > 3 || flow.cancelled.load(Ordering::SeqCst) {
+                                        let _ = fs::remove_file(&part);
+                                        skipped_files += 1;
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_secs(1));
                                     // Reintentar desde el principio del archivo
                                     let prev = stats.current_file_bytes.swap(0, Ordering::Relaxed);
                                     stats.bytes_transferred.fetch_sub(prev, Ordering::Relaxed);
@@ -881,6 +889,24 @@ fn keep_awake(on: bool) {
     let _ = on;
 }
 
+/// Opciones elegidas en la ventana de configuración.
+fn policies() -> (CollisionPolicy, ErrorPolicy) {
+    let c = pascal::Config::load();
+    let collision = match c.collision {
+        1 => CollisionPolicy::Overwrite,
+        2 => CollisionPolicy::OverwriteIfNewer,
+        3 => CollisionPolicy::Skip,
+        4 => CollisionPolicy::AutoRename,
+        _ => CollisionPolicy::Ask,
+    };
+    let error = match c.on_error {
+        1 => ErrorPolicy::Retry,
+        2 => ErrorPolicy::Abort,
+        _ => ErrorPolicy::Skip,
+    };
+    (collision, error)
+}
+
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
@@ -1033,8 +1059,8 @@ impl CopySession {
         let engine = Arc::new(
             SuperCopierEngine::new(CopyMode::Copy)
                 .with_buffer_size(DEFAULT_BUFFER_SIZE)
-                .with_collision_policy(CollisionPolicy::Ask)
-                .with_error_policy(ErrorPolicy::Skip),
+                .with_collision_policy(policies().0)
+                .with_error_policy(policies().1),
         );
 
         let mut speed_history = VecDeque::with_capacity(60);
@@ -1115,8 +1141,8 @@ impl CopySession {
             let new_engine = Arc::new(
                 SuperCopierEngine::new(self.copy_mode)
                     .with_buffer_size(DEFAULT_BUFFER_SIZE)
-                    .with_collision_policy(CollisionPolicy::Ask)
-                    .with_error_policy(ErrorPolicy::Skip),
+                    .with_collision_policy(policies().0)
+                    .with_error_policy(policies().1),
             );
             new_engine.set_speed_limit(self.speed_limit.bytes_per_sec());
 
@@ -1243,6 +1269,7 @@ impl CopySession {
 }
 
 pub struct SuperCopierApp {
+    settings: Option<pascal::Config>,
     sessions: Vec<CopySession>,
     active_session_idx: usize,
     next_session_id: usize,
@@ -1277,6 +1304,7 @@ impl SuperCopierApp {
             active_session_idx: 0,
             next_session_id: 2,
             expanded_view: config.expanded,
+            settings: None,
             active_tab: BottomTab::Queue,
         }
     }
@@ -1594,6 +1622,26 @@ impl eframe::App for SuperCopierApp {
                 }
             }
         }
+        if let Some(c) = &mut self.settings {
+            let (mut open, mut close) = (true, false);
+            egui::Window::new("Configuración").open(&mut open).collapsible(false).show(ctx, |ui| {
+                ui.label("Si el archivo ya existe:");
+                for (i, text) in ["Preguntar", "Sobrescribir", "Si es más nuevo", "Omitir", "Renombrar"].iter().enumerate() {
+                    ui.radio_value(&mut c.collision, i as u8, *text);
+                }
+                ui.label("Si hay un error:");
+                for (i, text) in ["Omitir", "Reintentar (3 veces)", "Cancelar"].iter().enumerate() {
+                    ui.radio_value(&mut c.on_error, i as u8, *text);
+                }
+                ui.label("Patrón de renombrado:");
+                ui.text_edit_singleline(&mut c.rename_new);
+                if ui.button("Guardar").clicked() { close = c.save().is_ok(); }
+                ui.separator();
+                ui.weak("SuperCopier2 en Rust • Licencia GPL");
+                ui.weak("Se aplica a las próximas copias.");
+            });
+            if !open || close { self.settings = None; }
+        }
         if any_active {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1847,6 +1895,7 @@ impl eframe::App for SuperCopierApp {
                         let paths = std::mem::take(&mut s.pending_sources);
                         s.enqueue_dropped_paths(paths);
                     }
+                    if ui.button("⚙ Opciones").clicked() { self.settings = Some(pascal::Config::load()); }
                     for (text, add) in [("Integrar", true), ("Quitar integración", false)] {
                         if ui.button(text).clicked() {
                             s.source_folder_display = match integrate(add) {
