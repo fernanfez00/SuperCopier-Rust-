@@ -9,6 +9,9 @@
 //!                               pausa, throttling, colisiones y telemetría.
 //! ============================================================================
 
+#[path = "../pascal.rs"]
+mod pascal;
+
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -403,6 +406,19 @@ impl SuperCopierEngine {
                 return;
             }
 
+            if let Some(free) = pascal::free_space(&dest_dir) {
+                let force = total_bytes <= free
+                    || rfd::MessageDialog::new()
+                        .set_title("Espacio insuficiente")
+                        .set_description(format!("Se necesitan {} y hay {} libres. ¿Continuar de todos modos?", format_bytes(total_bytes), format_bytes(free)))
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show() == rfd::MessageDialogResult::Yes;
+                if !force {
+                    stats.set_state(EngineState::Cancelled);
+                    return;
+                }
+            }
+
             // FASE 2: Asignación de búfer alineado y procesamiento de cola
             stats.set_state(EngineState::Running);
             let mut buffer = match AlignedBuffer::new(buffer_size) {
@@ -760,30 +776,7 @@ impl SuperCopierEngine {
                     _ => None,
                 }
             }
-            CollisionPolicy::AutoRename => Some(Self::generate_unique_name(dst)),
-        }
-    }
-
-    /// Genera nombres incrementales estilo SuperCopier (`archivo (1).ext`, `archivo (2).ext`).
-    fn generate_unique_name(path: &Path) -> PathBuf {
-        let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archivo");
-        let ext = path.extension().and_then(|e| e.to_str());
-
-        let mut counter = 1u32;
-        loop {
-            let candidate_name = match ext {
-                Some(e) => format!("{} ({}).{}", stem, counter, e),
-                None => format!("{} ({})", stem, counter),
-            };
-            let candidate = parent.join(candidate_name);
-            if !candidate.exists() {
-                return candidate;
-            }
-            counter += 1;
+            CollisionPolicy::AutoRename => Some(pascal::pattern_rename(dst, &pascal::Config::load().rename_new)),
         }
     }
 
@@ -1251,14 +1244,19 @@ impl SuperCopierApp {
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
         cc.egui_ctx.set_visuals(visuals);
 
-        let mut first = CopySession::new_empty(1, "Cliente #01".to_string(), "");
+        let config = pascal::Config::load();
+        let mut first = CopySession::new_empty(1, "Cliente #01".to_string(), &config.destination);
+        first.copy_mode = if config.moving { CopyMode::Move } else { CopyMode::Copy };
+        for option in [SpeedLimitOption::Mb50, SpeedLimitOption::Mb100, SpeedLimitOption::Mb250] {
+            if option.bytes_per_sec() == config.speed_limit { first.speed_limit = option; }
+        }
         first.enqueue_dropped_paths(std::env::args_os().skip(1).map(PathBuf::from).collect());
 
         Self {
             sessions: vec![first],
             active_session_idx: 0,
             next_session_id: 2,
-            expanded_view: true,
+            expanded_view: config.expanded,
             active_tab: BottomTab::Queue,
         }
     }
@@ -1532,6 +1530,14 @@ impl SuperCopierApp {
 
 impl Drop for SuperCopierApp {
     fn drop(&mut self) {
+        if let Some(s) = self.sessions.get(self.active_session_idx) {
+            let mut config = pascal::Config::load();
+            config.destination = s.dest_folder_input.clone();
+            config.moving = s.copy_mode == CopyMode::Move;
+            config.speed_limit = s.speed_limit.bytes_per_sec();
+            config.expanded = self.expanded_view;
+            let _ = config.save();
+        }
         for s in &self.sessions {
             s.engine.cancel();
         }
