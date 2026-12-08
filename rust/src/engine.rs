@@ -19,6 +19,13 @@ pub struct Control {
     pub cancel: AtomicBool,
     pub total: AtomicU64,
     pub done: AtomicU64,
+    pub skip: AtomicBool,
+    pub limit: AtomicU64,
+    pub file_total: AtomicU64,
+    pub file_done: AtomicU64,
+    pub files_done: AtomicU64,
+    /// (origen, destino) de cada archivo.
+    pub items: Mutex<Vec<(PathBuf, PathBuf)>>,
     pub current: Mutex<String>,
     pub errors: Mutex<Vec<String>>,
 }
@@ -95,9 +102,11 @@ fn copy_file(item: &Item, o: &Options) -> io::Result<bool> {
     let mut output = OpenOptions::new().write(true).create(true).truncate(offset == 0).open(&dst)?;
     input.seek(SeekFrom::Start(offset))?;
     output.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; if o.limit > 0 { 64 * 1024 } else { 1024 * 1024 }];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut start = Instant::now();
     o.control.done.fetch_add(offset, Relaxed);
+    o.control.file_done.store(offset, Relaxed);
+    let mut limit = o.control.limit.load(Relaxed);
     let mut done = 0u64;
     let copied = (|| -> io::Result<()> { loop {
         let pause = Instant::now();
@@ -108,13 +117,19 @@ fn copy_file(item: &Item, o: &Options) -> io::Result<bool> {
         if o.control.cancel.load(Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelado"));
         }
+        if o.control.skip.load(Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Other, "omitido"));
+        }
         let n = input.read(&mut buf)?;
         if n == 0 { return Ok(()); }
         output.write_all(&buf[..n])?;
         o.control.done.fetch_add(n as u64, Relaxed);
         done += n as u64;
-        if o.limit > 0 {
-            let wanted = Duration::from_secs_f64(done as f64 / o.limit as f64);
+        o.control.file_done.fetch_add(n as u64, Relaxed);
+        let now = o.control.limit.load(Relaxed);
+        if now != limit { limit = now; done = 0; start = Instant::now(); }
+        if limit > 0 {
+            let wanted = Duration::from_secs_f64(done as f64 / limit as f64);
             if let Some(wait) = wanted.checked_sub(start.elapsed()) { thread::sleep(wait); }
         }
     }})();
@@ -122,6 +137,11 @@ fn copy_file(item: &Item, o: &Options) -> io::Result<bool> {
         // No dejar archivos a medias (salvo al reanudar).
         drop(output);
         if offset == 0 { let _ = fs::remove_file(&dst); }
+        if o.control.skip.swap(false, Relaxed) {
+            let rest = meta.len().saturating_sub(o.control.file_done.load(Relaxed));
+            o.control.done.fetch_add(rest, Relaxed);
+            return Ok(false);
+        }
         return Err(err);
     }
     output.set_times(FileTimes::new().set_modified(meta.modified()?))?;
@@ -157,9 +177,16 @@ pub fn run(sources: &[PathBuf], dest: &Path, o: &Options) -> io::Result<usize> {
     let total = files.len();
     let bytes: u64 = files.iter().filter_map(|f| fs::metadata(&f.src).ok()).map(|m| m.len()).sum();
     o.control.total.store(bytes, Relaxed);
+    o.control.limit.store(o.limit, Relaxed);
+    if let Ok(mut list) = o.control.items.lock() {
+        *list = files.iter().map(|f| (f.src.clone(), f.dst.clone())).collect();
+    }
     for (i, item) in files.into_iter().enumerate() {
         println!("[{}/{}] {}", i + 1, total, item.src.display());
         if let Ok(mut c) = o.control.current.lock() { *c = item.src.display().to_string(); }
+        o.control.skip.store(false, Relaxed);
+        o.control.file_done.store(0, Relaxed);
+        o.control.file_total.store(fs::metadata(&item.src).map(|m| m.len()).unwrap_or(0), Relaxed);
         let mut result = copy_file(&item, o);
         if o.on_error == OnError::Retry {
             for _ in 0..3 {
@@ -173,6 +200,7 @@ pub fn run(sources: &[PathBuf], dest: &Path, o: &Options) -> io::Result<usize> {
             report(o, &item, &e);
             if o.on_error == OnError::EndOfList { later.push(item); } else { failed += 1; }
         }
+        o.control.files_done.store(i as u64 + 1, Relaxed);
     }
     for item in later {
         if let Err(e) = copy_file(&item, o) {
