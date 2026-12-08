@@ -61,7 +61,7 @@ impl Config {
             destination: String::new(),
             moving: false,
             speed_limit: 0,
-            expanded: true,
+            expanded: false,
             collision: 0,
             on_error: 0,
         };
@@ -72,7 +72,7 @@ impl Config {
                 Some(("Destination", v)) => c.destination = v.to_string(),
                 Some(("Move", v)) => c.moving = v == "true",
                 Some(("SpeedLimit", v)) => c.speed_limit = v.parse().unwrap_or(0),
-                Some(("Expanded", v)) => c.expanded = v == "true",
+                Some(("Details", v)) => c.expanded = v == "true",
                 Some(("Collision", v)) => c.collision = v.parse().unwrap_or(0),
                 Some(("OnError", v)) => c.on_error = v.parse().unwrap_or(0),
                 _ => {}
@@ -85,7 +85,7 @@ impl Config {
         let Some(file) = config_file() else { return Ok(()) };
         if let Some(dir) = file.parent() { std::fs::create_dir_all(dir)?; }
         std::fs::write(file, format!(
-            "RenameNewPattern={}\nDestination={}\nMove={}\nSpeedLimit={}\nExpanded={}\nCollision={}\nOnError={}\n",
+            "RenameNewPattern={}\nDestination={}\nMove={}\nSpeedLimit={}\nDetails={}\nCollision={}\nOnError={}\n",
             self.rename_new, self.destination, self.moving, self.speed_limit, self.expanded, self.collision, self.on_error
         ))
     }

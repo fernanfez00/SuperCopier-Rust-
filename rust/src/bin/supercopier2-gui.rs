@@ -13,6 +13,8 @@
 mod pascal;
 #[path = "../filelist.rs"]
 mod filelist;
+#[path = "../capture.rs"]
+mod capture;
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
@@ -106,6 +108,8 @@ pub enum CollisionPolicy {
     OverwriteIfNewer,  // Sobrescribir solo si el origen es más reciente
     Skip,              // Omitir archivo
     AutoRename,        // Renombrar automáticamente (ej. "archivo (1).txt")
+    Resume,            // Completar un destino parcial
+    RenameOld,         // Renombrar el archivo existente
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,7 +483,7 @@ impl SuperCopierEngine {
                 }
 
                 // Resolución de colisiones si el destino ya existe
-                let final_dest = match Self::resolve_collision(
+                let (final_dest, mut resume) = match Self::resolve_collision(
                     &task.source,
                     &task.destination,
                     collision_policy,
@@ -516,6 +520,10 @@ impl SuperCopierEngine {
 
                 // Bucle de reintento por archivo en caso de error de E/S
                 let mut attempts = 0;
+                // Se reanuda sobre una copia: el destino no se toca hasta terminar.
+                if resume && fs::copy(&final_dest, &part).is_err() {
+                    resume = false;
+                }
                 loop {
                     match Self::transfer_single_file(
                         &task.source,
@@ -525,6 +533,7 @@ impl SuperCopierEngine {
                         &flow,
                         &mut last_speed_check,
                         &mut bytes_since_last_check,
+                        resume,
                     )
                     .and_then(|done| {
                         if done { fs::rename(&part, &final_dest)?; }
@@ -679,6 +688,7 @@ impl SuperCopierEngine {
         flow: &FlowControl,
         last_speed_check: &mut Instant,
         bytes_since_last_check: &mut u64,
+        resume: bool,
     ) -> io::Result<bool> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -692,14 +702,22 @@ impl SuperCopierEngine {
         let mut dst_file = OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(!resume)
             .open(dst)?;
 
-        if file_len > 0 {
+        // Al reanudar no se preasigna: el tamaño indica lo ya copiado.
+        if file_len > 0 && !resume {
             let _ = dst_file.set_len(file_len);
         }
 
         let mut reader = src_file;
+        if resume {
+            let offset = dst_file.metadata()?.len().min(file_len);
+            io::Seek::seek(&mut reader, io::SeekFrom::Start(offset))?;
+            io::Seek::seek(&mut dst_file, io::SeekFrom::Start(offset))?;
+            stats.current_file_bytes.fetch_add(offset, Ordering::Relaxed);
+            stats.bytes_transferred.fetch_add(offset, Ordering::Relaxed);
+        }
         let slice = buffer.as_mut_slice();
         let mut throttle_window_start = Instant::now();
         let mut throttle_bytes_sent = 0u64;
@@ -765,9 +783,9 @@ impl SuperCopierEngine {
         dst: &Path,
         policy: CollisionPolicy,
         event_tx: &Sender<EngineEvent>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, bool)> {
         if !dst.exists() {
-            return Some(dst.to_path_buf());
+            return Some((dst.to_path_buf(), false));
         }
 
         let effective_policy = match policy {
@@ -790,17 +808,28 @@ impl SuperCopierEngine {
         };
 
         match effective_policy {
-            CollisionPolicy::Overwrite => Some(dst.to_path_buf()),
+            CollisionPolicy::Overwrite => Some((dst.to_path_buf(), false)),
             CollisionPolicy::Skip | CollisionPolicy::Ask => None,
             CollisionPolicy::OverwriteIfNewer => {
                 let src_mod = fs::metadata(src).and_then(|m| m.modified()).ok();
                 let dst_mod = fs::metadata(dst).and_then(|m| m.modified()).ok();
                 match (src_mod, dst_mod) {
-                    (Some(s), Some(d)) if s > d => Some(dst.to_path_buf()),
+                    (Some(s), Some(d)) if s > d => Some((dst.to_path_buf(), false)),
                     _ => None,
                 }
             }
-            CollisionPolicy::AutoRename => Some(pascal::pattern_rename(dst, &pascal::Config::load().rename_new)),
+            CollisionPolicy::AutoRename => Some((pascal::pattern_rename(dst, &pascal::Config::load().rename_new), false)),
+            CollisionPolicy::Resume => {
+                let have = fs::metadata(dst).ok()?.len();
+                let need = fs::metadata(src).ok()?.len();
+                if have == need { None } else { Some((dst.to_path_buf(), have < need)) }
+            }
+            CollisionPolicy::RenameOld => {
+                // Nunca renombrar el propio origen.
+                if fs::canonicalize(src).ok()? == fs::canonicalize(dst).ok()? { return None; }
+                fs::rename(dst, pascal::pattern_rename(dst, "<name>_Old<#>.<ext>")).ok()?;
+                Some((dst.to_path_buf(), false))
+            }
         }
     }
 
@@ -897,6 +926,8 @@ fn policies() -> (CollisionPolicy, ErrorPolicy) {
         2 => CollisionPolicy::OverwriteIfNewer,
         3 => CollisionPolicy::Skip,
         4 => CollisionPolicy::AutoRename,
+        5 => CollisionPolicy::Resume,
+        6 => CollisionPolicy::RenameOld,
         _ => CollisionPolicy::Ask,
     };
     let error = match c.on_error {
@@ -1297,7 +1328,21 @@ impl SuperCopierApp {
         for option in [SpeedLimitOption::Mb50, SpeedLimitOption::Mb100, SpeedLimitOption::Mb250] {
             if option.bytes_per_sec() == config.speed_limit { first.speed_limit = option; }
         }
-        first.enqueue_dropped_paths(std::env::args_os().skip(1).map(PathBuf::from).collect());
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.first().map_or(false, |a| a.to_str() == Some("--paste")) {
+            if let Some(list) = args.get(1) {
+                let text = fs::read_to_string(list).unwrap_or_default();
+                let _ = fs::remove_file(list);
+                let mut lines = text.trim_start_matches('\u{feff}').lines();
+                first.dest_folder_input = lines.next().unwrap_or("").to_string();
+                first.copy_mode = if lines.next() == Some("1") { CopyMode::Move } else { CopyMode::Copy };
+                first.enqueue_dropped_paths(lines.map(PathBuf::from).collect());
+            }
+        } else if !args.is_empty() {
+            // Desde el menú del Explorador nunca se empieza solo.
+            first.dest_folder_input.clear();
+            first.enqueue_dropped_paths(args.into_iter().map(PathBuf::from).collect());
+        }
 
         Self {
             sessions: vec![first],
@@ -1578,7 +1623,8 @@ impl SuperCopierApp {
 
 impl Drop for SuperCopierApp {
     fn drop(&mut self) {
-        if let Some(s) = self.sessions.get(self.active_session_idx) {
+        let pasted = std::env::args_os().nth(1).map_or(false, |a| a.to_str() == Some("--paste"));
+        if let Some(s) = self.sessions.get(self.active_session_idx).filter(|_| !pasted) {
             let mut config = pascal::Config::load();
             config.destination = s.dest_folder_input.clone();
             config.moving = s.copy_mode == CopyMode::Move;
@@ -1626,7 +1672,7 @@ impl eframe::App for SuperCopierApp {
             let (mut open, mut close) = (true, false);
             egui::Window::new("Configuración").open(&mut open).collapsible(false).show(ctx, |ui| {
                 ui.label("Si el archivo ya existe:");
-                for (i, text) in ["Preguntar", "Sobrescribir", "Si es más nuevo", "Omitir", "Renombrar"].iter().enumerate() {
+                for (i, text) in ["Preguntar", "Sobrescribir", "Si es más nuevo", "Omitir", "Renombrar", "Reanudar", "Renombrar viejo"].iter().enumerate() {
                     ui.radio_value(&mut c.collision, i as u8, *text);
                 }
                 ui.label("Si hay un error:");
@@ -1700,7 +1746,7 @@ impl eframe::App for SuperCopierApp {
             .frame(
                 Frame::new()
                     .fill(FluentPalette::BG_WINDOW)
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
                 // ============================================================
@@ -1815,7 +1861,7 @@ impl eframe::App for SuperCopierApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(3.0);
 
                 // ============================================================
                 // CABECERA SUPERIOR (Estado + Destino Editable + Ticket)
@@ -1876,7 +1922,7 @@ impl eframe::App for SuperCopierApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(3.0);
 
                 ui.horizontal_wrapped(|ui| {
                     let s = &mut self.sessions[self.active_session_idx];
@@ -1894,6 +1940,10 @@ impl eframe::App for SuperCopierApp {
                     if ui.add_enabled(ready, egui::Button::new("▶ Iniciar")).clicked() {
                         let paths = std::mem::take(&mut s.pending_sources);
                         s.enqueue_dropped_paths(paths);
+                    }
+                    let on = capture::is_on();
+                    if ui.selectable_label(on, "Capturar Ctrl+V").clicked() {
+                        if let Err(e) = capture::set(!on) { s.source_folder_display = e.to_string(); }
                     }
                     if ui.button("⚙ Opciones").clicked() { self.settings = Some(pascal::Config::load()); }
                     for (text, add) in [("Integrar", true), ("Quitar integración", false)] {
@@ -1945,14 +1995,14 @@ impl eframe::App for SuperCopierApp {
                         );
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(3.0);
 
                     // Tarjeta del archivo actual y doble barra de progreso
                     Frame::new()
                         .fill(FluentPalette::BG_CARD)
                         .stroke(Stroke::new(1.0, FluentPalette::BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(14))
+                        .inner_margin(Margin::same(7))
                         .show(ui, |ui| {
                             let s = &self.sessions[self.active_session_idx];
                             ui.horizontal(|ui| {
@@ -1981,11 +2031,11 @@ impl eframe::App for SuperCopierApp {
                                 });
                             });
 
-                            ui.add_space(10.0);
+                            ui.add_space(3.0);
                             Self::draw_fluent_progress_bar(ui, global_pct, 9.0, true);
-                            ui.add_space(5.0);
+                            ui.add_space(1.0);
                             Self::draw_fluent_progress_bar(ui, file_pct, 4.0, false);
-                            ui.add_space(8.0);
+                            ui.add_space(2.0);
 
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -2013,7 +2063,7 @@ impl eframe::App for SuperCopierApp {
                             });
                         });
 
-                    ui.add_space(10.0);
+                    ui.add_space(3.0);
 
                     // Fila de 3 Tarjetas de Métricas
                     ui.columns(3, |cols| {
@@ -2023,7 +2073,7 @@ impl eframe::App for SuperCopierApp {
                             .fill(FluentPalette::BG_CARD)
                             .stroke(Stroke::new(1.0, FluentPalette::BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::same(12))
+                            .inner_margin(Margin::same(6))
                             .show(&mut cols[0], |ui| {
                                 ui.set_min_height(72.0);
                                 ui.label(
@@ -2057,7 +2107,7 @@ impl eframe::App for SuperCopierApp {
                             .fill(FluentPalette::BG_CARD)
                             .stroke(Stroke::new(1.0, FluentPalette::BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::same(12))
+                            .inner_margin(Margin::same(6))
                             .show(&mut cols[1], |ui| {
                                 ui.set_min_height(72.0);
                                 ui.label(
@@ -2066,7 +2116,7 @@ impl eframe::App for SuperCopierApp {
                                         .size(20.0)
                                         .strong(),
                                 );
-                                ui.add_space(14.0);
+                                ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(format!(
                                         "Transcurrido: {} • Total: ~{}",
@@ -2082,7 +2132,7 @@ impl eframe::App for SuperCopierApp {
                             .fill(FluentPalette::BG_CARD)
                             .stroke(Stroke::new(1.0, FluentPalette::BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::same(12))
+                            .inner_margin(Margin::same(6))
                             .show(&mut cols[2], |ui| {
                                 ui.set_min_height(72.0);
                                 ui.label(
@@ -2091,7 +2141,7 @@ impl eframe::App for SuperCopierApp {
                                         .size(20.0)
                                         .strong(),
                                 );
-                                ui.add_space(14.0);
+                                ui.add_space(4.0);
                                 let rem_files = total_files.saturating_sub(files_done);
                                 let rem_bytes = total_bytes.saturating_sub(done_bytes);
                                 ui.label(
@@ -2106,9 +2156,9 @@ impl eframe::App for SuperCopierApp {
                             });
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(3.0);
                     self.render_controls_bar(ui);
-                    ui.add_space(10.0);
+                    ui.add_space(3.0);
 
                     // ========================================================
                     // PANEL INFERIOR CON PESTAÑAS (Cola / Completados / Conflictos)
@@ -2117,7 +2167,7 @@ impl eframe::App for SuperCopierApp {
                         .fill(FluentPalette::BG_CARD)
                         .stroke(Stroke::new(1.0, FluentPalette::BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
+                        .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
                             let s = &mut self.sessions[self.active_session_idx];
 
@@ -2211,6 +2261,12 @@ impl eframe::App for SuperCopierApp {
                                                             .send(CollisionPolicy::AutoRename);
                                                         resolved_indices.push(idx);
                                                     }
+                                                    for (text, policy) in [("Reanudar", CollisionPolicy::Resume), ("Renombrar viejo", CollisionPolicy::RenameOld)] {
+                                                        if ui.small_button(text).clicked() {
+                                                            let _ = conflict.responder.send(policy);
+                                                            resolved_indices.push(idx);
+                                                        }
+                                                    }
                                                     if ui.small_button("Reemplazar").clicked() {
                                                         let _ = conflict
                                                             .responder
@@ -2221,7 +2277,7 @@ impl eframe::App for SuperCopierApp {
                                             );
                                         });
                                     });
-                                ui.add_space(4.0);
+                                ui.add_space(1.0);
                             }
                             for idx in resolved_indices.into_iter().rev() {
                                 s.conflicts.remove(idx);
@@ -2253,7 +2309,7 @@ impl eframe::App for SuperCopierApp {
                                                     },
                                                 );
                                             });
-                                            ui.add_space(3.0);
+                                            ui.add_space(1.0);
                                         }
                                     }
                                     BottomTab::Conflicts => {
@@ -2267,7 +2323,7 @@ impl eframe::App for SuperCopierApp {
                                 });
                         });
 
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
                             "Motor Rust • Búfer: {} • Sesiones Activas: {} • Transferencia Actual: {}",
@@ -2286,7 +2342,7 @@ impl eframe::App for SuperCopierApp {
                         .fill(FluentPalette::BG_CARD)
                         .stroke(Stroke::new(1.0, FluentPalette::BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(14))
+                        .inner_margin(Margin::same(7))
                         .show(ui, |ui| {
                             let s = &self.sessions[self.active_session_idx];
                             ui.horizontal(|ui| {
@@ -2319,7 +2375,7 @@ impl eframe::App for SuperCopierApp {
                                 .size(12.0),
                             );
 
-                            ui.add_space(10.0);
+                            ui.add_space(3.0);
 
                             ui.horizontal(|ui| {
                                 ui.allocate_ui(
@@ -2335,7 +2391,7 @@ impl eframe::App for SuperCopierApp {
                                 );
                             });
 
-                            ui.add_space(4.0);
+                            ui.add_space(1.0);
 
                             ui.horizontal(|ui| {
                                 ui.allocate_ui(
@@ -2354,7 +2410,7 @@ impl eframe::App for SuperCopierApp {
                                 );
                             });
 
-                            ui.add_space(12.0);
+                            ui.add_space(4.0);
 
                             ui.columns(3, |cols| {
                                 Frame::new()
@@ -2416,7 +2472,7 @@ impl eframe::App for SuperCopierApp {
                             });
                         });
 
-                    ui.add_space(12.0);
+                    ui.add_space(4.0);
                     self.render_controls_bar(ui);
                 }
 
@@ -2455,17 +2511,24 @@ impl eframe::App for SuperCopierApp {
 // ============================================================================
 
 fn main() -> eframe::Result<()> {
+    if std::env::args_os().nth(1).map_or(false, |a| a.to_str() == Some("--listen")) {
+        capture::listen();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SuperCopier2 Rust — Gestión Profesional de Copias")
-            .with_inner_size([860.0, 610.0])
-            .with_min_inner_size([680.0, 340.0]),
+            .with_inner_size([540.0, 360.0])
+            .with_min_inner_size([480.0, 220.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "SuperCopier2 Rust",
         options,
-        Box::new(|cc| Ok(Box::new(SuperCopierApp::new(cc)))),
+        Box::new(|cc| {
+            cc.egui_ctx.set_zoom_factor(0.72);
+            Ok(Box::new(SuperCopierApp::new(cc)))
+        }),
     )
 }
