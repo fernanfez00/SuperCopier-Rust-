@@ -15,6 +15,8 @@ mod pascal;
 mod filelist;
 #[path = "../capture.rs"]
 mod capture;
+#[path = "../multi.rs"]
+mod multi;
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
@@ -1082,6 +1084,8 @@ pub struct CopySession {
     pub speed_limit: SpeedLimitOption,
     pub done_action: DoneAction,
     was_running: bool,
+    detached: bool,
+    from_paste: bool,
 }
 
 impl CopySession {
@@ -1124,6 +1128,8 @@ impl CopySession {
             speed_limit: SpeedLimitOption::Unlimited,
             done_action: DoneAction::KeepAwake,
             was_running: false,
+            detached: false,
+            from_paste: false,
         }
     }
 
@@ -1322,6 +1328,9 @@ impl SuperCopierApp {
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
         cc.egui_ctx.set_visuals(visuals);
 
+        multi::claim();
+        // Si la captura está activada, asegura que el capturador siga en marcha.
+        if capture::is_on() { let _ = capture::set(true); }
         let config = pascal::Config::load();
         let mut first = CopySession::new_empty(1, "Cliente #01".to_string(), &config.destination);
         first.copy_mode = if config.moving { CopyMode::Move } else { CopyMode::Copy };
@@ -1624,7 +1633,7 @@ impl SuperCopierApp {
 impl Drop for SuperCopierApp {
     fn drop(&mut self) {
         let pasted = std::env::args_os().nth(1).map_or(false, |a| a.to_str() == Some("--paste"));
-        if let Some(s) = self.sessions.get(self.active_session_idx).filter(|_| !pasted) {
+        if let Some(s) = self.sessions.get(self.active_session_idx).filter(|s| !pasted && !s.from_paste) {
             let mut config = pascal::Config::load();
             config.destination = s.dest_folder_input.clone();
             config.moving = s.copy_mode == CopyMode::Move;
@@ -1650,6 +1659,12 @@ impl eframe::App for SuperCopierApp {
             }
         }
 
+        let new = multi::take_new(&mut self.next_session_id);
+        self.sessions.extend(new);
+        for s in self.sessions.iter_mut().filter(|s| s.detached) {
+            multi::floating(ctx, s);
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
         if !self.sessions[self.active_session_idx].conflicts.is_empty() {
             self.expanded_view = true;
         }
@@ -1924,6 +1939,7 @@ impl eframe::App for SuperCopierApp {
 
                 ui.add_space(3.0);
 
+                let mut join_all = false;
                 ui.horizontal_wrapped(|ui| {
                     let s = &mut self.sessions[self.active_session_idx];
                     if ui.button("+ Archivos").clicked() {
@@ -1941,6 +1957,8 @@ impl eframe::App for SuperCopierApp {
                         let paths = std::mem::take(&mut s.pending_sources);
                         s.enqueue_dropped_paths(paths);
                     }
+                    if ui.button("Separar").clicked() { s.detached = true; }
+                    if ui.button("Juntar todas").clicked() { join_all = true; }
                     let on = capture::is_on();
                     if ui.selectable_label(on, "Capturar Ctrl+V").clicked() {
                         if let Err(e) = capture::set(!on) { s.source_folder_display = e.to_string(); }
@@ -1955,6 +1973,10 @@ impl eframe::App for SuperCopierApp {
                         }
                     }
                 });
+
+                if join_all {
+                    for s in &mut self.sessions { s.detached = false; }
+                }
 
                 if self.expanded_view {
                     // ========================================================
@@ -2513,6 +2535,12 @@ impl eframe::App for SuperCopierApp {
 fn main() -> eframe::Result<()> {
     if std::env::args_os().nth(1).map_or(false, |a| a.to_str() == Some("--listen")) {
         capture::listen();
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).map_or(false, |a| a.to_str() == Some("--pastehere")) {
+        if let Some(dest) = std::env::args_os().nth(2) {
+            capture::paste_here(&dest.to_string_lossy());
+        }
         return Ok(());
     }
     let options = eframe::NativeOptions {

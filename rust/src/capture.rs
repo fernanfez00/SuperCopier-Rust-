@@ -21,11 +21,26 @@ pub fn set(on: bool) -> std::io::Result<()> {
         let command = format!("\"{}\" --listen", exe.display());
         hidden("reg").args(["add", key, "/v", "SuperCopier2", "/d", command.as_str(), "/f"]).status()?;
         hidden(&exe.to_string_lossy()).arg("--listen").spawn()?;
+        let menu = r"HKCU\Software\Classes\Directory\Background\shell\SuperCopier2Paste";
+        hidden("reg").args(["add", menu, "/ve", "/d", "Pegar con SuperCopier2", "/f"]).status()?;
+        let sub = format!(r"{menu}\command");
+        let here = format!("\"{}\" --pastehere \"%V\"", exe.display());
+        hidden("reg").args(["add", sub.as_str(), "/ve", "/d", here.as_str(), "/f"]).status()?;
     } else {
         if file.exists() { std::fs::remove_file(&file)?; }
         hidden("reg").args(["delete", key, "/v", "SuperCopier2", "/f"]).status()?;
+        hidden("reg").args(["delete", r"HKCU\Software\Classes\Directory\Background\shell\SuperCopier2Paste", "/f"]).status()?;
     }
     Ok(())
+}
+
+/// Registro para diagnosticar: %APPDATA%\SuperCopier2\capture.log
+fn log(text: &str) {
+    if let Some(file) = flag().map(|f| f.with_file_name("capture.log")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+            let _ = std::io::Write::write_all(&mut f, format!("{text}\r\n").as_bytes());
+        }
+    }
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -36,7 +51,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $files=[Windows.Forms.Clipboard]::GetFileDropList()
 $effect=[Windows.Forms.Clipboard]::GetData('Preferred DropEffect')
 $move=0; if($effect){ if($effect.ReadByte() -band 2){$move=1} }
-if($env:SC2_DESKTOP -eq '1'){ $dest=[Environment]::GetFolderPath('Desktop') } else {
+if($env:SC2_DEST){ $dest=$env:SC2_DEST } elseif($env:SC2_DESKTOP -eq '1'){ $dest=[Environment]::GetFolderPath('Desktop') } else {
   $paths=@((New-Object -ComObject Shell.Application).Windows() | Where-Object {$_.HWND -eq [int64]$env:SC2_HWND} | ForEach-Object {$_.Document.Folder.Self.Path} | Select-Object -Unique)
   # Con varias pestañas no se adivina: el usuario elige el destino.
   $dest=''; if($paths.Count -eq 1 -and (Test-Path -LiteralPath $paths[0] -PathType Container)){$dest=$paths[0]}
@@ -44,20 +59,36 @@ if($env:SC2_DESKTOP -eq '1'){ $dest=[Environment]::GetFolderPath('Desktop') } el
 $dest; $move; $files
 ";
 
-fn paste(window: isize, desktop: bool) -> std::io::Result<()> {
+fn paste(window: isize, desktop: bool, dest: &str) -> std::io::Result<()> {
     let out = hidden("powershell")
         .args(["-NoProfile", "-STA", "-Command", SCRIPT])
+        .env("SC2_DEST", dest)
         .env("SC2_HWND", window.to_string())
         .env("SC2_DESKTOP", if desktop { "1" } else { "0" })
         .output()?;
     if !out.status.success() || out.stdout.is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::Other, "No se pudo leer el portapapeles"));
+        let detail = format!("No se pudo leer el portapapeles: {}", String::from_utf8_lossy(&out.stderr));
+        log(&detail);
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, detail));
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let list = std::env::temp_dir().join(format!("sc2-{stamp}.txt"));
-    std::fs::write(&list, out.stdout)?;
-    std::process::Command::new(std::env::current_exe()?).arg("--paste").arg(list).spawn()?;
+    let dir = super::multi::inbox().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "sin APPDATA"))?;
+    std::fs::create_dir_all(&dir)?;
+    let temp = dir.join(format!("{stamp}.tmp"));
+    std::fs::write(&temp, out.stdout)?;
+    std::fs::rename(&temp, temp.with_extension("txt"))?;
+    if !super::multi::app_running() {
+        std::process::Command::new(std::env::current_exe()?).spawn()?;
+    }
+    log("pegado enviado");
     Ok(())
+}
+
+/// Entrada del menú "Pegar con SuperCopier2" (no depende del gancho).
+pub fn paste_here(dest: &str) {
+    if let Err(e) = paste(0, false, dest) {
+        rfd::MessageDialog::new().set_title("SuperCopier2").set_description(e.to_string()).show();
+    }
 }
 
 #[cfg(windows)]
@@ -95,10 +126,11 @@ pub fn listen() {
             let len = GetClassNameW(window, name.as_mut_ptr(), 64).max(0) as usize;
             let class = String::from_utf16_lossy(&name[..len]);
             let desktop = class == "Progman" || class == "WorkerW";
+            log(&format!("Ctrl+V en ventana {class}"));
             if desktop || class == "CabinetWClass" {
                 if !BUSY.swap(true, SeqCst) {
                     std::thread::spawn(move || {
-                        if let Err(e) = paste(window, desktop) {
+                        if let Err(e) = paste(window, desktop, "") {
                             rfd::MessageDialog::new().set_title("SuperCopier2").set_description(e.to_string()).show();
                         }
                         BUSY.store(false, SeqCst);
@@ -115,7 +147,8 @@ pub fn listen() {
     unsafe {
         CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if GetLastError() == 183 { return; } // ya hay un capturador
-        if SetWindowsHookExW(13, hook, GetModuleHandleW(std::ptr::null()), 0) == 0 { return; }
+        if SetWindowsHookExW(13, hook, GetModuleHandleW(std::ptr::null()), 0) == 0 { log("no se pudo instalar el gancho"); return; }
+        log("capturador iniciado");
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             if !is_on() { std::process::exit(0); }
