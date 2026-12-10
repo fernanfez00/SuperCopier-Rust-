@@ -1,5 +1,7 @@
 //! Aspecto visual: paleta, estilos y el icono de la aplicación (dibujado por código).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Stroke, TextStyle, Theme};
 
 use crate::settings::ThemePref;
@@ -12,6 +14,17 @@ pub const OK: Color32 = Color32::from_rgb(34, 197, 94);
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
 
+/// Acento del tema "Compacto" (`#eb6b3b`).
+const COMPACT_ACCENT: Color32 = Color32::from_rgb(235, 107, 59);
+
+/// `true` mientras el tema "Compacto" está activo. Usa la variante oscura de egui, pero con la
+/// paleta y las medidas de la interfaz compacta.
+static COMPACT: AtomicBool = AtomicBool::new(false);
+
+fn compact_active() -> bool {
+    COMPACT.load(Ordering::Relaxed)
+}
+
 pub struct Palette {
     pub bg: Color32,
     pub card: Color32,
@@ -22,7 +35,16 @@ pub struct Palette {
 }
 
 pub fn palette(dark: bool) -> Palette {
-    if dark {
+    if dark && compact_active() {
+        Palette {
+            bg: Color32::from_rgb(24, 26, 31),
+            card: Color32::from_rgb(31, 34, 40),
+            card_stroke: Color32::from_rgb(45, 49, 57),
+            text: Color32::from_rgb(241, 243, 245),
+            weak: Color32::from_rgb(148, 155, 166),
+            track: Color32::from_rgb(43, 48, 58),
+        }
+    } else if dark {
         Palette {
             bg: Color32::from_rgb(22, 24, 28),
             card: Color32::from_rgb(32, 35, 41),
@@ -45,6 +67,8 @@ pub fn palette(dark: bool) -> Palette {
 
 fn visuals(dark: bool) -> egui::Visuals {
     let p = palette(dark);
+    let compact = dark && compact_active();
+    let accent = if compact { COMPACT_ACCENT } else { ACCENT };
     let mut v = if dark {
         egui::Visuals::dark()
     } else {
@@ -52,7 +76,9 @@ fn visuals(dark: bool) -> egui::Visuals {
     };
     v.panel_fill = p.bg;
     v.window_fill = p.card;
-    v.extreme_bg_color = if dark {
+    v.extreme_bg_color = if compact {
+        Color32::from_rgb(15, 17, 21)
+    } else if dark {
         Color32::from_rgb(12, 14, 20)
     } else {
         Color32::WHITE
@@ -61,12 +87,12 @@ fn visuals(dark: bool) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0, p.card_stroke);
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(8);
-    v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = ACCENT.linear_multiply(if dark { 0.45 } else { 0.35 });
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = accent;
+    v.selection.bg_fill = accent.linear_multiply(if dark { 0.45 } else { 0.35 });
+    v.selection.stroke = Stroke::new(1.0, accent);
     v.override_text_color = Some(p.text);
 
-    let r = CornerRadius::same(8);
+    let r = CornerRadius::same(if compact { 7 } else { 8 });
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -78,45 +104,58 @@ fn visuals(dark: bool) -> egui::Visuals {
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.card_stroke);
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.weak.linear_multiply(0.55));
-    v.widgets.inactive.bg_fill = if dark {
+    v.widgets.inactive.bg_fill = if compact {
+        Color32::from_rgb(38, 42, 50)
+    } else if dark {
         Color32::from_rgb(40, 46, 60)
     } else {
         Color32::from_rgb(232, 236, 244)
     };
     v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
-    v.widgets.hovered.bg_fill = if dark {
+    v.widgets.hovered.bg_fill = if compact {
+        Color32::from_rgb(49, 54, 64)
+    } else if dark {
         Color32::from_rgb(52, 60, 78)
     } else {
         Color32::from_rgb(220, 227, 240)
     };
     v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
-    v.widgets.active.bg_fill = ACCENT_DARK;
-    v.widgets.active.weak_bg_fill = ACCENT_DARK;
+    let active = if compact { accent } else { ACCENT_DARK };
+    v.widgets.active.bg_fill = active;
+    v.widgets.active.weak_bg_fill = active;
     v
 }
 
 /// Aplica el tema elegido y el estilo general.
 pub fn apply(ctx: &egui::Context, pref: ThemePref) {
+    let compact = pref == ThemePref::Compact;
+    COMPACT.store(compact, Ordering::Relaxed);
     ctx.set_visuals_of(Theme::Dark, visuals(true));
     ctx.set_visuals_of(Theme::Light, visuals(false));
     ctx.set_theme(match pref {
-        ThemePref::Dark => egui::ThemePreference::Dark,
+        ThemePref::Dark | ThemePref::Compact => egui::ThemePreference::Dark,
         ThemePref::Light => egui::ThemePreference::Light,
         ThemePref::System => egui::ThemePreference::System,
     });
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        s.spacing.button_padding = egui::vec2(12.0, 6.0);
-        s.spacing.window_margin = Margin::same(14);
-        s.spacing.interact_size.y = 28.0;
+        // Medidas: la variante compacta reduce márgenes, relleno y tamaños de letra.
+        let (gap, pad, margin, height, heading, body, small) = if compact {
+            (6.0, egui::vec2(10.0, 4.0), 10, 26.0, 19.0, 13.0, 11.0)
+        } else {
+            (8.0, egui::vec2(12.0, 6.0), 14, 28.0, 22.0, 14.5, 12.0)
+        };
+        s.spacing.item_spacing = egui::vec2(gap, gap);
+        s.spacing.button_padding = pad;
+        s.spacing.window_margin = Margin::same(margin);
+        s.spacing.interact_size.y = height;
         s.text_styles
-            .insert(TextStyle::Heading, FontId::proportional(22.0));
+            .insert(TextStyle::Heading, FontId::proportional(heading));
         s.text_styles
-            .insert(TextStyle::Body, FontId::proportional(14.5));
+            .insert(TextStyle::Body, FontId::proportional(body));
         s.text_styles
-            .insert(TextStyle::Button, FontId::proportional(14.5));
+            .insert(TextStyle::Button, FontId::proportional(body));
         s.text_styles
-            .insert(TextStyle::Small, FontId::proportional(12.0));
+            .insert(TextStyle::Small, FontId::proportional(small));
     });
 }
 

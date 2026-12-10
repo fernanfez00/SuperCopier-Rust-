@@ -142,6 +142,7 @@ strings! {
     ThemeDark => "Oscuro", "Dark";
     ThemeLight => "Claro", "Light";
     ThemeSystem => "Sistema", "System";
+    ThemeCompact => "Compacto", "Compact";
     MinimizeToTray => "Al cerrar, seguir en la bandeja del sistema", "Keep running in the system tray when closed";
     StartWithWindows => "Iniciar con Windows", "Start with Windows";
     MaxParallel => "Copias simultáneas", "Simultaneous copies";

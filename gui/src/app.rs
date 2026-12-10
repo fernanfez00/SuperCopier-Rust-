@@ -1071,6 +1071,11 @@ impl App {
                                         ThemePref::System,
                                         K::ThemeSystem.tr(lang),
                                     );
+                                    ui.selectable_value(
+                                        &mut d.theme,
+                                        ThemePref::Compact,
+                                        K::ThemeCompact.tr(lang),
+                                    );
                                 });
                                 ui.end_row();
 

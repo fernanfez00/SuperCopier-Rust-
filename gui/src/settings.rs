@@ -13,6 +13,8 @@ pub enum ThemePref {
     Dark,
     Light,
     System,
+    /// Tema "Compacto": paleta y medidas de la interfaz compacta.
+    Compact,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,7 @@ impl Settings {
         let theme = match cfg.extra.get("Gui.Theme").map(String::as_str) {
             Some("light") => ThemePref::Light,
             Some("system") => ThemePref::System,
+            Some("compact") => ThemePref::Compact,
             Some("dark") => ThemePref::Dark,
             _ => d.theme,
         };
@@ -117,6 +120,7 @@ impl Settings {
                 ThemePref::Dark => "dark",
                 ThemePref::Light => "light",
                 ThemePref::System => "system",
+                ThemePref::Compact => "compact",
             }
             .into(),
         );
@@ -165,6 +169,9 @@ mod tests {
         assert_eq!(back.cfg.copy_buffer_size, 262_144);
         assert_eq!(back.lang_pref, Some(Lang::En));
         assert_eq!(back.theme, ThemePref::Light);
+        s.theme = ThemePref::Compact;
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).theme, ThemePref::Compact);
         assert_eq!(back.max_parallel, 3);
         assert_eq!(back.end_action, EndAction::Keep);
         assert!(!back.keep_in_tray);
