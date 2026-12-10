@@ -1,0 +1,185 @@
+# SuperCopier2 — port a Rust
+
+Port a Rust de **SuperCopier2** (GliGli / SFX Team, GPL-2.0-or-later): motor de copia, interfaz gráfica
+(`supercopier-gui.exe`) y herramienta de línea de comandos (`supercopier.exe`). El código Delphi original
+sigue intacto en la raíz del repositorio.
+
+## Interfaz gráfica (`supercopier-gui.exe`)
+
+- **Vista de copia** inspirada en la maqueta: tarjetas **Desde → A**, progreso con degradado naranja, velocidad
+  en MB/s y KB/s con mini-gráfica, tiempo restante, y la barra de título con el resumen
+  («Copiando 1 archivo • 25% • 00:06:18 restante»). Si hay varias copias, una tira superior permite cambiar de una a otra.
+- **Pausar/Continuar, Saltar** el archivo actual y **Cancelar**. Pausa/salto funcionan también durante una pregunta.
+- **Panel «Ver detalles / Lista de copia»** con cuatro pestañas:
+  - **Lista de copia**: tabla Origen · Tamaño · Destino · Estado con selección múltiple (clic, Ctrl, Mayús) y la
+    barra de herramientas del SuperCopier2 original: *Subir, Bajar, Al principio, Al final, Añadir archivos/carpeta,
+    Quitar, Guardar cola, Cargar cola, Pausar/Reanudar selección*. Se edita **en vivo**, sin parar la copia
+    (el archivo que se está copiando queda protegido).
+  - **Registro de errores** (se puede guardar a un fichero).
+  - **Opciones y reglas**: qué hacer si el archivo existe / si hay un error y el límite de velocidad, cambiables
+    mientras copia.
+  - **Gráfica de velocidad**: ahora / media / máxima.
+- **Guardar y cargar listas de copia** (`.scl`, el mismo formato que SuperCopier2): «Guardar cola» y «Cargar cola» dentro
+  de la copia, y «Cargar lista…» en la cabecera para crear una copia nueva desde un fichero. Las listas del original
+  se pueden abrir.
+- **Límite de velocidad en vivo** (misma escala que SuperCopier2) y opción de límite por defecto.
+- **Colisiones y errores** resueltos desde la propia pantalla (omitir, sobrescribir, reanudar, solo si es
+  diferente, renombrar el nuevo o el existente, reintentar, dejar para el final, «aplicar a todos»).
+- **Arrastrar y soltar** archivos y carpetas sobre la ventana y diálogo «Nueva copia» (copiar/mover).
+- **Bandeja del sistema**: al cerrar la ventana sigue funcionando; el icono muestra la velocidad y permite
+  abrir/salir. Si hay una pregunta pendiente, la ventana vuelve a aparecer sola.
+- **Instancia única**: lo que lance el Explorador se envía a la ventana que ya está abierta.
+- **Barra de estado**: versión del motor, copias activas, CPU y RAM del propio programa.
+- **Ajustes**: idioma (español/inglés/automático), tema oscuro/claro/sistema, copias simultáneas, acción al
+  terminar, bloque de copia, atributos/permisos NTFS, patrones de renombrado, inicio con Windows.
+
+### Uso desde el Explorador (sustituto del «secuestro» de copias del original)
+
+Windows no permite que un programa sin extensión de shell sustituya la copia nativa del Explorador, así que
+SuperCopier2 (Rust) se integra así:
+
+1. En **Ajustes → Explorador → Instalar** (o ejecutando `install-shell.cmd`) se añaden, solo para tu usuario y sin
+   administrador, las entradas **Copiar con SuperCopier**, **Cortar con SuperCopier** y **Pegar con SuperCopier**.
+2. Flujo habitual: selecciona archivos → **Ctrl+C** (o Ctrl+X) en el Explorador → clic derecho en la carpeta de
+   destino (o en el fondo de la carpeta) → **Pegar con SuperCopier**. Funciona con cualquier cantidad de archivos.
+3. Alternativa: clic derecho sobre los elementos → **Copiar con SuperCopier** (se van acumulando) y luego **Pegar con
+   SuperCopier** en el destino. El menú clásico se ve en Windows 11 en **«Mostrar más opciones»**; con más de 15
+   elementos seleccionados Windows oculta estas entradas, usa entonces Ctrl+C.
+
+Si mueves la carpeta del programa, vuelve a pulsar **Instalar** para actualizar las rutas.
+
+### Interceptación automática de las copias del Explorador
+
+Port de la extensión de shell de SuperCopier2 (`SC2C++`), escrita en Rust (`shellext/`, `supercopier_shellext.dll`).
+Es un *DragDropHandler*: cuando **arrastras o pegas** archivos en una carpeta o unidad, el Explorador la consulta;
+SuperCopier2 añade «Copiar aquí / Mover aquí con SuperCopier2» y, si la interceptación está activa, las deja como
+acción por defecto, así que el arrastre normal y el Ctrl+V acaban en SuperCopier2.
+
+- **Instalar**: Ajustes → Explorador → *Instalar extensión* (o `install-intercept.cmd`). Se registra solo para tu
+  usuario, sin administrador. Para todos los usuarios: `install-intercept-all-users.cmd` como administrador.
+  Después, cierra y reabre las ventanas del Explorador.
+- **Activar/desactivar** sin desinstalar: casilla *Interceptación activa* en Ajustes.
+- Solo actúa si SuperCopier2 está en marcha (usa *Iniciar con Windows*: arranca en la bandeja). Si no lo está, la
+  extensión se retira sola y el Explorador copia como siempre.
+- Igual que el original: los movimientos dentro del mismo disco no se interceptan (son renombrados instantáneos) y
+  tampoco lo que arrastran otros programas (p. ej. 7-Zip).
+- Seguridad: la DLL no hace nada por sí misma; solo avisa al programa por un puerto local protegido con un *token*
+  del usuario. Todos sus métodos están protegidos contra *panics* y usan esperas de décimas de segundo, para no
+  poder bloquear el Explorador.
+- **Quitar**: *Quitar extensión* (o `uninstall-intercept.cmd`). Windows puede mantener la DLL cargada hasta
+  reiniciar el Explorador o cerrar sesión.
+- La carpeta del programa debe conservar `supercopier_shellext.dll` junto al `.exe`. Cada zip lleva la DLL de su
+  arquitectura (x64 para Windows de 64 bits).
+- Aviso: el comportamiento exacto de Ctrl+V depende de la versión de Windows. Si en tu equipo el pegado no se
+  intercepta, el arrastre sí, y siempre queda «Pegar con SuperCopier» del menú contextual.
+
+### Línea de órdenes de la GUI
+
+```text
+supercopier-gui --minimized                       # arranca en la bandeja
+supercopier-gui --copy C:\Datos D:\Fotos --to E:\Backup
+supercopier-gui --move C:\Descargas\a.iso --to D:\ISOs
+supercopier-gui --stage copy "C:\ruta\archivo"    # prepara un elemento
+supercopier-gui --paste "D:\Destino"              # pega lo preparado o el portapapeles
+supercopier-gui --install-shell | --uninstall-shell
+supercopier-gui --install-intercept [--install-intercept-all-users] | --uninstall-intercept
+```
+
+Los ajustes se guardan en `%APPDATA%\SuperCopier2\supercopier.ini` (mismas claves que el original más `Gui.*`).
+Requiere OpenGL 2.0 o superior (cualquier PC con drivers gráficos normales).
+
+## Motor y herramienta de consola
+
+### Qué hace el motor
+
+- Copiar y **mover** ficheros y carpetas (recursivo, con carpetas vacías).
+- **Reanudar** copias interrumpidas (comprueba tamaño y fecha, como el original).
+- **Colisiones**: omitir, sobrescribir, reanudar, sobrescribir si es diferente, renombrar nuevo / renombrar existente
+  (con patrones `<name>_New<#>.<ext>`), cancelar. Preguntar o fijar la acción por línea de órdenes.
+- **Errores de copia**: omitir, reintentar, dejar para el final de la lista, cancelar.
+- **Límite de velocidad** (KB/s) y tamaño de bloque configurable. Lectura y escritura solapadas
+  (hilo lector + escritor con cola acotada), equivalente a la E/S asíncrona del original.
+- Copia de **atributos** y de **seguridad NTFS** (propietario/DACL/SACL) en Windows.
+- Aviso de **espacio libre insuficiente** (Windows).
+- Guardar/cargar **listas de copia** en el mismo formato `.scl` de SuperCopier2 (`SC2 CopyList`).
+- Configuración en `supercopier.ini` (mismos nombres de clave que el original) y carga de los
+  ficheros de idioma `.lng` de `Compil/Languages`.
+- Rutas largas (>260) y Unicode los gestiona la biblioteca estándar de Rust en Windows.
+
+### Uso de `supercopier.exe`
+
+```text
+supercopier [OPCIONES] <ORIGEN>... <DESTINO>
+supercopier [OPCIONES] --load-list <FICHERO.scl>
+```
+
+Ejemplos:
+
+```text
+supercopier C:\Fotos D:\Copia
+supercopier -m --on-collision rename-new C:\Descargas\*.iso E:\ISOs
+supercopier --throttle 2048 --buffer 1024 --attributes C:\Datos \\servidor\backup
+supercopier --save-list trabajo.scl C:\Datos D:\Backup       # solo prepara la lista
+supercopier --load-list trabajo.scl                          # la ejecuta después
+```
+
+`supercopier --help` muestra todas las opciones. Código de salida: `0` correcto, `1` hubo errores o se canceló,
+`2` error de uso. `Ctrl+C` cancela limpiamente (borra la copia incompleta salvo `--keep-unfinished`).
+
+## Compilar
+
+Necesitas Rust estable reciente (la GUI usa egui 0.38, que pide Rust 1.95 o superior; el motor y la consola
+compilan con 1.75):
+
+```text
+cargo build --release --workspace
+cargo test --workspace
+```
+
+Los ejecutables quedan en `target/release/`: `supercopier(.exe)` y `supercopier-gui(.exe)`.
+
+### Con GitHub Actions
+
+El workflow `.github/workflows/build.yml` se ejecuta en cada *push*, *pull request* o manualmente
+(pestaña **Actions → Build (Rust) → Run workflow**):
+
+1. `test`: `cargo fmt --check`, `clippy` y `cargo test` en Windows y Linux.
+2. `build-windows`: compila `supercopier-gui.exe` y `supercopier.exe` para x64 y x86 y sube un `.zip` como
+   *artifact* (con README, LICENSE, scripts del menú contextual y los idiomas `.lng`).
+3. `release`: si subes una etiqueta `v*` (p. ej. `git tag v2.2.0 && git push --tags`) publica una *release*
+   con los `.zip`.
+
+## Correspondencia con el código Delphi
+
+| Delphi | Rust |
+|---|---|
+| `SCCommon.pas` (tipos, `SizeToString`, `PatternRename`, escala de velocidad) | `src/common.rs` |
+| `SCWin32.pas`, partes de `SCCommon`/`SCFileList`/`SCDirList` que llaman a Win32, `SCProcessPrivileges.pas` | `src/fsops.rs` (`std` + `windows-sys`) |
+| `SCBaseList.pas`, `SCDirList.pas`, `SCFileList.pas` | `src/lists.rs` (punteros → índices; formato `.scl` idéntico) |
+| `SCCopier.pas`, `SCAnsiBufferedCopier.pas`, `SCWideUnbufferedCopier.pas`, bucle de `SCCopyThread.Execute` | `src/copier.rs` |
+| `SCConfig.pas`, `SCConfigShared.pas` | `src/config.rs` (solo INI) |
+| `SCLocEngine.pas` | `src/loc.rs` |
+| `SuperCopier2.dpr` | `src/main.rs` (CLI) y `gui/` (interfaz gráfica) |
+| `SCCopyForm`, `SCMainForm`, `SCConfigForm`, formularios de colisión/error/espacio | `gui/src/app.rs` (egui) |
+| `SCWorkThread*`, `SCBaseListQueue` | `gui/src/job.rs` (hilos + cola de trabajos) |
+| `SC2C++/DDShellExt.cpp`, `SC2ShellExt.cpp` | `shellext/` (DLL COM en Rust) + registro en `gui/src/shell.rs` |
+| `SCAPI*`, `SCAPIClient.cpp` | `ipc/` (protocolo local con *token*) |
+
+## Lo que NO está portado
+
+- La API entre procesos del original (`SCAPI*.pas`): se sustituye por un protocolo local propio (`ipc/`).
+  La extensión de shell `SC2C++` **sí** está portada (ver arriba).
+- Los formularios Delphi originales (se rehicieron con egui, no se tradujeron uno a uno), el instalador NSIS
+  (`Install/SC2.nsi`), la configuración en el **registro**, el copiador ANSI para Windows 9x y el resto de textos
+  de `SCLocStrings` (la GUI trae español e inglés propios; los `.lng` solo aportan unidades y nombres de acciones
+  en la consola).
+- Las notificaciones emergentes (globos) de la bandeja; los avisos se muestran dentro de la ventana.
+
+## Diferencias de comportamiento
+
+- Los enlaces/uniones a carpetas **no se siguen** al listar (el original podía entrar en bucles); se avisa y se omiten.
+- Tras un reintento los contadores de totales no se duplican y las listas cargadas reciben identificadores propios,
+  para que "cancelar listado" no borre elementos cargados antes.
+- Un patrón de renombrado que no cambia el nombre se corta a los 1000 intentos en vez de colgarse.
+
+Licencia: GPL-2.0-or-later, como el proyecto original.

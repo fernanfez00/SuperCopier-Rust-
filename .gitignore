@@ -75,3 +75,7 @@ modules/
 *.prf
 *.db
 /Compil/Compil.rar
+
+# Rust
+/target
+**/*.rs.bk

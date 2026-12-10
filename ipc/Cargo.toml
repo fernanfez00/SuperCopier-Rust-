@@ -1,0 +1,7 @@
+[package]
+name = "supercopier-ipc"
+version = "2.2.0"
+edition = "2021"
+description = "Protocolo local entre SuperCopier2 (GUI), el menú contextual y la extensión de shell"
+license = "GPL-2.0-or-later"
+rust-version = "1.75"

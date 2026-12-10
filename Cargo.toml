@@ -1,0 +1,36 @@
+[package]
+name = "supercopier"
+version = "2.2.0"
+edition = "2021"
+rust-version = "1.75"
+description = "SuperCopier2 portado a Rust: copia/mueve archivos con reanudación, límite de velocidad y lista de copia"
+license = "GPL-2.0-or-later"
+readme = "README-RUST.md"
+
+[workspace]
+members = ["gui", "ipc", "shellext"]
+
+[lib]
+name = "supercopier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "supercopier"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

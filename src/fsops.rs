@@ -1,0 +1,393 @@
+//! Operaciones de sistema de ficheros (equivalente a las partes de `SCWin32.pas`,
+//! `SCCommon.pas` y `SCFileList.pas` que tocan el SO).
+//!
+//! La parte portable usa solo `std`. Lo específico de Windows (atributos,
+//! seguridad NTFS, espacio libre, privilegios, prioridad) usa `windows-sys`
+//! detrás de `cfg(windows)`; en otras plataformas hay versiones neutras para
+//! poder ejecutar las pruebas en Linux/macOS.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// Fecha de modificación con resolución de 2 s (la de `FileAge` de Delphi,
+/// que devuelve hora DOS). `None` si el fichero no existe.
+pub fn file_age(path: &Path) -> Option<i64> {
+    let m = fs::metadata(path).ok()?;
+    let t = m.modified().ok()?;
+    let secs = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    Some(secs.div_euclid(2))
+}
+
+/// Tamaño de un fichero por nombre; 0 si no se puede leer (`GetFileSizeByName`).
+pub fn file_size_by_name(path: &Path) -> i64 {
+    fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+}
+
+/// ¿Existe algo (fichero) con ese nombre?
+pub fn exists(path: &Path) -> bool {
+    fs::metadata(path).is_ok()
+}
+
+/// Quita los atributos del destino (p. ej. solo lectura) para poder escribirlo.
+pub fn clear_attributes(path: &Path) -> io::Result<()> {
+    imp::clear_attributes(path)
+}
+
+/// Copia atributos de `src` a `dst`.
+pub fn copy_attributes(src: &Path, dst: &Path) -> io::Result<()> {
+    imp::copy_attributes(src, dst)
+}
+
+/// Copia la seguridad NTFS (propietario, grupo, DACL) de `src` a `dst`.
+/// En plataformas que no son Windows no hace nada.
+pub fn copy_security(src: &Path, dst: &Path) -> io::Result<()> {
+    imp::copy_security(src, dst)
+}
+
+/// Espacio libre y total (en bytes) del volumen que contiene `path`.
+/// `None` si no se puede consultar (en cuyo caso se omite la comprobación).
+pub fn disk_free_space(path: &Path) -> Option<(i64, i64)> {
+    imp::disk_free_space(path)
+}
+
+/// Nombre del volumen que contiene `path` (raíz o punto de montaje).
+pub fn volume_name(path: &Path) -> String {
+    imp::volume_name(path)
+}
+
+/// Borra un fichero quitando antes el atributo de solo lectura.
+pub fn delete_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Reintento quitando solo-lectura (SetFileAttributes NORMAL + DeleteFile)
+            if clear_attributes(path).is_ok() {
+                fs::remove_file(path)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Borra un directorio vacío quitando antes sus atributos.
+pub fn remove_dir(path: &Path) -> io::Result<()> {
+    let _ = clear_attributes(path);
+    fs::remove_dir(path)
+}
+
+/// Copia la fecha de modificación de un directorio a otro.
+pub fn copy_dir_times(src: &Path, dst: &Path) -> io::Result<()> {
+    let t = fs::metadata(src)?.modified()?;
+    let f = open_dir_for_times(dst)?;
+    f.set_modified(t)
+}
+
+#[cfg(windows)]
+fn open_dir_for_times(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS: necesario para abrir directorios
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(0x0200_0000)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_dir_for_times(path: &Path) -> io::Result<fs::File> {
+    // En Unix abrir un directorio de solo lectura basta para set_modified.
+    fs::File::open(path)
+}
+
+/// Nombre de fichero (último componente) como `String`.
+pub fn file_name_string(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Directorio padre ("ruta" del fichero, `WideExtractFilePath`).
+pub fn parent_dir(path: &Path) -> PathBuf {
+    path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// Prioridad del proceso (`SetProcessPriority`). `class` es una constante
+/// `*_PRIORITY_CLASS` de Windows; se ignora en otras plataformas.
+pub fn set_process_priority(class: u32) -> io::Result<()> {
+    imp::set_process_priority(class)
+}
+
+/// Activa un privilegio en el token del proceso (`ProcessSetPrivilege`), p. ej.
+/// `"SeSecurityPrivilege"` para poder copiar las SACL.
+pub fn enable_privilege(name: &str) -> io::Result<()> {
+    imp::enable_privilege(name)
+}
+
+// ---------------------------------------------------------------------------
+// Windows
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+mod imp {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, LUID,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetFileAttributesW, GetVolumePathNameW, SetFileAttributesW,
+        FILE_ATTRIBUTE_NORMAL, INVALID_FILE_ATTRIBUTES,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, SetPriorityClass,
+    };
+
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    fn wide_str(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn last_err() -> io::Error {
+        io::Error::last_os_error()
+    }
+
+    pub fn clear_attributes(path: &Path) -> io::Result<()> {
+        let w = wide(path);
+        // SAFETY: `w` es una cadena UTF-16 terminada en NUL que vive durante la llamada.
+        let ok = unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        if ok == 0 {
+            Err(last_err())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn copy_attributes(src: &Path, dst: &Path) -> io::Result<()> {
+        let s = wide(src);
+        let d = wide(dst);
+        // SAFETY: punteros a cadenas UTF-16 terminadas en NUL válidas durante la llamada.
+        unsafe {
+            let attr = GetFileAttributesW(s.as_ptr());
+            if attr == INVALID_FILE_ATTRIBUTES {
+                return Err(last_err());
+            }
+            if SetFileAttributesW(d.as_ptr(), attr) == 0 {
+                return Err(last_err());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn copy_security(src: &Path, dst: &Path) -> io::Result<()> {
+        let s = wide(src);
+        let d = wide(dst);
+        let mut owner = null_mut();
+        let mut group = null_mut();
+        let mut dacl = null_mut();
+        let mut sacl = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: todos los punteros de salida son locales; `sd` se libera con LocalFree.
+        unsafe {
+            // Primero con SACL (requiere SeSecurityPrivilege); si falla, sin ella.
+            let mut info = OWNER_SECURITY_INFORMATION
+                | GROUP_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | SACL_SECURITY_INFORMATION;
+            let mut rc = GetNamedSecurityInfoW(
+                s.as_ptr(),
+                SE_FILE_OBJECT,
+                info,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                &mut sacl,
+                &mut sd,
+            );
+            if rc != ERROR_SUCCESS {
+                info &= !SACL_SECURITY_INFORMATION;
+                sacl = null_mut();
+                rc = GetNamedSecurityInfoW(
+                    s.as_ptr(),
+                    SE_FILE_OBJECT,
+                    info,
+                    &mut owner,
+                    &mut group,
+                    &mut dacl,
+                    &mut null_mut(),
+                    &mut sd,
+                );
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+            let mut rc2 = SetNamedSecurityInfoW(
+                d.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                info,
+                owner,
+                group,
+                dacl,
+                sacl,
+            );
+            if rc2 != ERROR_SUCCESS {
+                // Reintento sin propietario/grupo (requieren privilegios especiales)
+                let info2 = info & !(OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION);
+                rc2 = SetNamedSecurityInfoW(
+                    d.as_ptr() as *mut u16,
+                    SE_FILE_OBJECT,
+                    info2,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    sacl,
+                );
+            }
+            LocalFree(sd as _);
+            if rc2 != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(rc2 as i32));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn disk_free_space(path: &Path) -> Option<(i64, i64)> {
+        let w = wide(path);
+        let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+        // SAFETY: punteros de salida locales y cadena NUL-terminada.
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, &mut total_free) };
+        if ok == 0 {
+            None
+        } else {
+            Some((free as i64, total as i64))
+        }
+    }
+
+    pub fn volume_name(path: &Path) -> String {
+        let w = wide(path);
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `buf` tiene capacidad indicada; `w` es NUL-terminada.
+        let ok = unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if ok == 0 {
+            return path
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    pub fn set_process_priority(class: u32) -> io::Result<()> {
+        // SAFETY: GetCurrentProcess devuelve un pseudo-handle siempre válido.
+        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+        if ok == 0 {
+            Err(last_err())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn enable_privilege(name: &str) -> io::Result<()> {
+        let n = wide_str(name);
+        // SAFETY: estructuras locales inicializadas; el token se cierra siempre.
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
+                return Err(last_err());
+            }
+            let mut luid = LUID {
+                LowPart: 0,
+                HighPart: 0,
+            };
+            if LookupPrivilegeValueW(null(), n.as_ptr(), &mut luid) == 0 {
+                let e = last_err();
+                CloseHandle(token);
+                return Err(e);
+            }
+            let mut tp: TOKEN_PRIVILEGES = std::mem::zeroed();
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            let ok = AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut());
+            let err = GetLastError();
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            // AdjustTokenPrivileges "tiene éxito" aunque no asigne todos (ERROR_NOT_ALL_ASSIGNED = 1300)
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resto de plataformas (solo para desarrollo y pruebas)
+// ---------------------------------------------------------------------------
+#[cfg(not(windows))]
+mod imp {
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    pub fn clear_attributes(path: &Path) -> io::Result<()> {
+        let meta = fs::metadata(path)?;
+        let mut perm = meta.permissions();
+        if perm.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            fs::set_permissions(path, perm)?;
+        }
+        Ok(())
+    }
+
+    pub fn copy_attributes(src: &Path, dst: &Path) -> io::Result<()> {
+        let perm = fs::metadata(src)?.permissions();
+        fs::set_permissions(dst, perm)
+    }
+
+    pub fn copy_security(_src: &Path, _dst: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn disk_free_space(_path: &Path) -> Option<(i64, i64)> {
+        None
+    }
+
+    pub fn volume_name(path: &Path) -> String {
+        path.ancestors()
+            .last()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn set_process_priority(_class: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn enable_privilege(_name: &str) -> io::Result<()> {
+        Ok(())
+    }
+}
