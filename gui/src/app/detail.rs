@@ -1200,7 +1200,9 @@ mod tests {
             is_move: false,
             list_file: None,
         };
-        assert!(source_label(&spec, "Sources").ends_with("iso/"));
+        // El separador final depende de la plataforma (`\` en Windows, `/` en el resto).
+        let expected = format!("iso{}", if cfg!(windows) { '\\' } else { '/' });
+        assert!(source_label(&spec, "Sources").ends_with(&expected));
         let spec2 = JobSpec {
             sources: vec!["/a/x".into(), "/b/y".into()],
             ..spec
