@@ -1,0 +1,121 @@
+name: Build (Rust)
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Formato, clippy y pruebas, en Windows y en Linux
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formato
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Pruebas
+        run: cargo test --workspace --locked
+
+  # Ejecutables de Windows (consola + interfaz gráfica)
+  build-windows:
+    name: Windows ${{ matrix.arch }}
+    needs: test
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Compilar (release)
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+
+      # Prueba real de la extensión de shell en Windows: la carga como el Explorador, rellena un menú de
+      # "soltar" y ejecuta «Copiar aquí». Es informativa (no bloquea el empaquetado).
+      - name: Probar extensión de shell
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo build --release --locked --example harness -p supercopier-shellext --target ${{ matrix.target }}
+          $rel = "target/${{ matrix.target }}/release"
+          $tmp = Join-Path $env:RUNNER_TEMP "sc2test"
+          New-Item -ItemType Directory -Force -Path "$tmp/dest" | Out-Null
+          Set-Content -Path "$tmp/origen.txt" -Value "hola"
+          & "$rel/examples/harness.exe" (Resolve-Path "$rel/supercopier_shellext.dll") "$tmp\origen.txt" "$tmp\dest"
+          if ($LASTEXITCODE -ne 0) { throw "El arnés de la extensión de shell falló ($LASTEXITCODE)" }
+
+      - name: Empaquetar
+        shell: pwsh
+        run: |
+          $name = "supercopier-rust-${{ matrix.arch }}"
+          $rel = "target/${{ matrix.target }}/release"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "$rel/supercopier-gui.exe" "dist/$name/"
+          Copy-Item "$rel/supercopier.exe" "dist/$name/"
+          Copy-Item "$rel/supercopier_shellext.dll" "dist/$name/"
+          Copy-Item "README-RUST.md" "dist/$name/"
+          Copy-Item "LICENSE" "dist/$name/"
+          Copy-Item "packaging/*.cmd" "dist/$name/"
+          if (Test-Path "Compil/Languages") {
+            Copy-Item "Compil/Languages" "dist/$name/Languages" -Recurse
+          }
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supercopier-rust-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # Al subir una etiqueta (p. ej. v2.2.0) se publica una release con los .zip
+  release:
+    name: Publicar release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
