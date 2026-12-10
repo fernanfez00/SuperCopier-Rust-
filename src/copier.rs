@@ -12,12 +12,12 @@
 //!   lo que da el mismo efecto (lectura y escritura solapadas) de forma portable
 //!   y segura.
 
-use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{channel, sync_channel};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 use crate::common::*;
 use crate::fsops;
 use crate::lists::*;
+use crate::usb::{
+    block_size_for, round_up, Block, UsbMode, DEFAULT_BLOCK_KB, DEFAULT_QUEUE_DEPTH, IO_ALIGN,
+};
 
 /// Nombres de las acciones que se muestran en el registro de errores
 /// (ids 16..22 de los ficheros `.lng`).
@@ -246,6 +249,20 @@ pub struct Copier<E: CopyEvents> {
     pub throttle_interval_ms: u64,
     pub action_names: ActionNames,
 
+    // ---- optimizaciones para memorias USB (véase [`crate::usb`])
+    /// Cuándo se aplican.
+    pub usb_mode: UsbMode,
+    /// Tamaño de bloque (bytes) cuando se aplican.
+    pub usb_block_size: usize,
+    /// Bloques en vuelo entre lector y escritor cuando se aplican.
+    pub usb_queue_depth: usize,
+    /// Escritura sin caché y directa al medio (bloques alineados).
+    pub usb_unbuffered: bool,
+    /// Vaciar la caché al terminar cada fichero (si la escritura no es directa).
+    pub usb_flush: bool,
+    /// Resultado de la detección de USB por volumen (modo automático).
+    usb_cache: HashMap<String, bool>,
+
     last_base_list_id: i32,
     throttle_last_time: Instant,
     throttle_last_size: i64,
@@ -282,6 +299,12 @@ impl<E: CopyEvents> Copier<E> {
             throttle_speed_limit_kb: 1024,
             throttle_interval_ms: 1000,
             action_names: ActionNames::default(),
+            usb_mode: UsbMode::Off,
+            usb_block_size: DEFAULT_BLOCK_KB as usize * 1024,
+            usb_queue_depth: DEFAULT_QUEUE_DEPTH as usize,
+            usb_unbuffered: true,
+            usb_flush: true,
+            usb_cache: HashMap::new(),
             last_base_list_id: -1,
             throttle_last_time: Instant::now(),
             throttle_last_size: 0,
@@ -984,6 +1007,51 @@ impl<E: CopyEvents> Copier<E> {
         }
     }
 
+    /// ¿Se aplican las optimizaciones USB al copiar hacia `dest`? En modo automático el
+    /// resultado de la detección se recuerda por volumen.
+    fn usb_active_for(&mut self, dest: &Path) -> bool {
+        match self.usb_mode {
+            UsbMode::Off => false,
+            UsbMode::Always => true,
+            UsbMode::Auto => {
+                let vol = fsops::volume_name(dest);
+                if let Some(&v) = self.usb_cache.get(&vol) {
+                    return v;
+                }
+                let v = fsops::is_usb_volume(dest);
+                self.usb_cache.insert(vol, v);
+                v
+            }
+        }
+    }
+
+    /// Escribe un bloque en el destino y avanza el progreso. Con E/S alineada (`align`) la
+    /// longitud se redondea hacia arriba a [`IO_ALIGN`] rellenando con ceros; quien llama debe
+    /// recortar el fichero a su tamaño real al terminar (`padded` avisa de que hubo relleno).
+    /// `Ok(false)` = abortar el fichero (cancelado o saltado).
+    #[allow(clippy::too_many_arguments)]
+    fn write_block(
+        &mut self,
+        dfile: &mut File,
+        blk: &mut Block,
+        align: bool,
+        src: &Path,
+        dest: &Path,
+        src_size: i64,
+        padded: &mut bool,
+    ) -> io::Result<bool> {
+        let n = blk.len();
+        let wlen = if align { round_up(n) } else { n };
+        if wlen > n {
+            blk.zero_tail(wlen);
+            *padded = true;
+        }
+        dfile.write_all(blk.head(wlen))?;
+        self.current.copied_size += n as i64;
+        self.copied_size += n as i64;
+        Ok(self.progress_tick(src, dest, src_size))
+    }
+
     fn copy_file_inner(
         &mut self,
         src: &Path,
@@ -991,29 +1059,32 @@ impl<E: CopyEvents> Copier<E> {
         src_size: i64,
         resume: bool,
     ) -> io::Result<()> {
-        let mut sfile = File::open(src)?;
+        let usb = self.usb_active_for(dest);
+        let mut sfile = fsops::open_source(src, usb)?;
         let src_modified = sfile.metadata()?.modified().ok();
 
         // quitar atributos del destino (p. ej. solo lectura) para poder escribirlo
         let _ = fsops::clear_attributes(dest);
 
-        let mut dfile = if resume {
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dest)?
+        // E/S directa (sin caché del sistema y con escritura al medio): solo con las
+        // optimizaciones USB. Si el destino no la admite, se abre de forma normal.
+        let (mut dfile, align) = if usb && self.usb_unbuffered {
+            match fsops::open_dest(dest, resume, true) {
+                Ok(f) => (f, true),
+                Err(_) => (fsops::open_dest(dest, resume, false)?, false),
+            }
         } else {
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(dest)?
+            (fsops::open_dest(dest, resume, false)?, false)
         };
 
         let mut skipped = 0i64;
         if resume {
             skipped = (dfile.metadata()?.len() as i64).min(src_size);
+            if align && skipped < src_size {
+                // la E/S directa solo escribe en posiciones alineadas: se repite el trozo
+                // que quedó a medias
+                skipped -= skipped % IO_ALIGN as i64;
+            }
             self.current.skipped_size = skipped;
             self.skipped_size += skipped;
             sfile.seek(SeekFrom::Start(skipped as u64))?;
@@ -1024,72 +1095,142 @@ impl<E: CopyEvents> Copier<E> {
         dfile.seek(SeekFrom::Start(skipped as u64))?;
 
         let mut result: io::Result<()> = Ok(());
+        let mut padded = false;
 
         if src_size > 0 && skipped < src_size {
             let remaining = (src_size - skipped) as u64;
-            let bufsize = self.buffer_size.max(4096);
-            let (tx, rx) = sync_channel::<io::Result<Vec<u8>>>(MAX_WAITING_IO);
+            let (bufsize, depth) = if usb {
+                (
+                    block_size_for(self.usb_block_size, align),
+                    self.usb_queue_depth.max(1),
+                )
+            } else {
+                (self.buffer_size.max(4096), MAX_WAITING_IO)
+            };
 
-            thread::scope(|s| {
-                // Hilo lector: va rellenando bloques mientras el escritor trabaja.
-                s.spawn(move || {
-                    let mut left = remaining;
-                    while left > 0 {
-                        let n = (bufsize as u64).min(left) as usize;
-                        let mut buf = vec![0u8; n];
-                        match read_full(&mut sfile, &mut buf) {
-                            Ok(0) => {
-                                let _ = tx.send(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "el fichero origen es más corto de lo esperado",
-                                )));
-                                break;
+            if usb && remaining <= bufsize as u64 {
+                // Fichero de un solo bloque (lo habitual con muchos ficheros pequeños): se
+                // lee y se escribe aquí mismo, sin crear un hilo lector por fichero.
+                let n = remaining as usize;
+                let mut blk = Block::new(if align { round_up(n) } else { n });
+                match read_full(&mut sfile, &mut blk.spare_mut()[..n]) {
+                    Ok(k) if k == n => {
+                        blk.set_len(n);
+                        if let Err(e) = self.write_block(
+                            &mut dfile,
+                            &mut blk,
+                            align,
+                            src,
+                            dest,
+                            src_size,
+                            &mut padded,
+                        ) {
+                            result = Err(e);
+                        }
+                    }
+                    Ok(_) => {
+                        result = Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "el fichero origen es más corto de lo esperado",
+                        ));
+                    }
+                    Err(e) => result = Err(e),
+                }
+            } else {
+                let (tx, rx) = sync_channel::<io::Result<Block>>(depth);
+                // Los bloques ya usados vuelven al lector por aquí: se reutilizan en vez de
+                // reservar y poner a cero memoria nueva para cada bloque.
+                let (free_tx, free_rx) = channel::<Block>();
+                let max_blocks = depth + 2; // en el canal + leyendo + escribiendo
+
+                thread::scope(|s| {
+                    // Hilo lector: va rellenando bloques mientras el escritor trabaja.
+                    s.spawn(move || {
+                        let mut left = remaining;
+                        let mut made = 0usize;
+                        while left > 0 {
+                            let n = (bufsize as u64).min(left) as usize;
+                            let mut blk = match free_rx.try_recv() {
+                                Ok(b) => b,
+                                Err(_) if made < max_blocks => {
+                                    made += 1;
+                                    Block::new(bufsize)
+                                }
+                                Err(_) => match free_rx.recv() {
+                                    Ok(b) => b,
+                                    Err(_) => break, // el escritor terminó
+                                },
+                            };
+                            match read_full(&mut sfile, &mut blk.spare_mut()[..n]) {
+                                Ok(0) => {
+                                    let _ = tx.send(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "el fichero origen es más corto de lo esperado",
+                                    )));
+                                    break;
+                                }
+                                Ok(k) => {
+                                    blk.set_len(k);
+                                    left -= k as u64;
+                                    if tx.send(Ok(blk)).is_err() {
+                                        break; // el escritor terminó (cancelado o error)
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(e));
+                                    break;
+                                }
                             }
-                            Ok(k) => {
-                                buf.truncate(k);
-                                left -= k as u64;
-                                if tx.send(Ok(buf)).is_err() {
-                                    break; // el escritor terminó (cancelado o error)
+                        }
+                    });
+
+                    // Escritor (este hilo)
+                    for msg in rx.iter() {
+                        match msg {
+                            Ok(mut blk) => {
+                                let r = self.write_block(
+                                    &mut dfile,
+                                    &mut blk,
+                                    align,
+                                    src,
+                                    dest,
+                                    src_size,
+                                    &mut padded,
+                                );
+                                let _ = free_tx.send(blk);
+                                match r {
+                                    Ok(true) => {}
+                                    Ok(false) => break,
+                                    Err(e) => {
+                                        result = Err(e);
+                                        break;
+                                    }
                                 }
                             }
                             Err(e) => {
-                                let _ = tx.send(Err(e));
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                // Escritor (este hilo)
-                for msg in rx.iter() {
-                    match msg {
-                        Ok(buf) => {
-                            if let Err(e) = dfile.write_all(&buf) {
                                 result = Err(e);
                                 break;
                             }
-                            let n = buf.len() as i64;
-                            self.current.copied_size += n;
-                            self.copied_size += n;
-                            if !self.progress_tick(src, dest, src_size) {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            result = Err(e);
-                            break;
                         }
                     }
-                }
-                drop(rx); // desbloquea al lector si seguía esperando
-            });
+                    // desbloquea al lector si seguía esperando (bloque o hueco en el canal)
+                    drop(rx);
+                    drop(free_tx);
+                });
+            }
         }
 
         // Si quedó incompleta, el fichero termina donde se dejó de escribir
-        // (así se puede reanudar después).
+        // (así se puede reanudar después). Con E/S alineada, además, hay que quitar el
+        // relleno de la última escritura.
         let done = self.current.copied_size + self.current.skipped_size;
-        if done < src_size {
-            let _ = dfile.set_len(done as u64);
+        if done < src_size || padded {
+            let r = dfile.set_len(done as u64);
+            if padded && result.is_ok() {
+                if let Err(e) = r {
+                    result = Err(e);
+                }
+            }
         }
 
         if result.is_ok() {
@@ -1098,6 +1239,13 @@ impl<E: CopyEvents> Copier<E> {
                 if let Err(e) = dfile.set_modified(t) {
                     let a = self.action_names.update_time.clone();
                     self.generic_error(&a, dest, &e.to_string());
+                }
+            }
+            // con escritura directa los datos ya están en el medio; si no, se vacía la caché
+            // para que quitar la memoria después sea seguro
+            if usb && self.usb_flush && !align {
+                if let Err(e) = dfile.sync_all() {
+                    result = Err(e);
                 }
             }
         }

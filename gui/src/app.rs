@@ -19,6 +19,7 @@ use crate::sysinfo::SysInfo;
 use crate::theme::{self, palette, ACCENT, DANGER, OK, WARN};
 use crate::tray::{Tray, TrayEvent};
 use crate::{paths, shell};
+use supercopier::usb::UsbMode;
 
 mod detail;
 use supercopier_ipc::{Flags, Mode, Msg};
@@ -46,6 +47,7 @@ struct NewCopyDlg {
 enum Tab {
     General,
     Copy,
+    Usb,
     Shell,
 }
 
@@ -1018,6 +1020,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut dlg.tab, Tab::General, K::TabGeneral.tr(lang));
                     ui.selectable_value(&mut dlg.tab, Tab::Copy, K::TabCopy.tr(lang));
+                    ui.selectable_value(&mut dlg.tab, Tab::Usb, K::TabUsb.tr(lang));
                     ui.selectable_value(&mut dlg.tab, Tab::Shell, K::TabShell.tr(lang));
                 });
                 ui.separator();
@@ -1220,6 +1223,104 @@ impl App {
                             &mut d.cfg.copy_resume_no_age_verification,
                             K::ResumeNoAge.tr(lang),
                         );
+                    }
+                    Tab::Usb => {
+                        ui.label(RichText::new(K::UsbTitle.tr(lang)).strong());
+                        ui.label(RichText::new(K::UsbHelp.tr(lang)).color(p.weak));
+                        ui.add_space(6.0);
+                        egui::Grid::new("g_usb")
+                            .num_columns(2)
+                            .spacing([16.0, 10.0])
+                            .show(ui, |ui| {
+                                ui.label(K::UsbMode.tr(lang));
+                                egui::ComboBox::from_id_salt("usbmode")
+                                    .selected_text(match d.cfg.usb_mode {
+                                        UsbMode::Off => K::UsbModeOff.tr(lang),
+                                        UsbMode::Auto => K::UsbModeAuto.tr(lang),
+                                        UsbMode::Always => K::UsbModeAlways.tr(lang),
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut d.cfg.usb_mode,
+                                            UsbMode::Off,
+                                            K::UsbModeOff.tr(lang),
+                                        );
+                                        ui.selectable_value(
+                                            &mut d.cfg.usb_mode,
+                                            UsbMode::Auto,
+                                            K::UsbModeAuto.tr(lang),
+                                        );
+                                        ui.selectable_value(
+                                            &mut d.cfg.usb_mode,
+                                            UsbMode::Always,
+                                            K::UsbModeAlways.tr(lang),
+                                        );
+                                    });
+                                ui.end_row();
+
+                                ui.add_enabled_ui(d.cfg.usb_mode != UsbMode::Off, |ui| {
+                                    ui.label(K::UsbBlock.tr(lang));
+                                });
+                                ui.add_enabled_ui(d.cfg.usb_mode != UsbMode::Off, |ui| {
+                                    let cur = d.cfg.usb_block_kb;
+                                    let text = if cur % 1024 == 0 {
+                                        format!("{} MB", cur / 1024)
+                                    } else {
+                                        format!("{cur} KB")
+                                    };
+                                    egui::ComboBox::from_id_salt("usbblock")
+                                        .selected_text(text)
+                                        .show_ui(ui, |ui| {
+                                            for mb in [1, 2, 4, 8, 16, 32] {
+                                                ui.selectable_value(
+                                                    &mut d.cfg.usb_block_kb,
+                                                    mb * 1024,
+                                                    format!("{mb} MB"),
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.end_row();
+
+                                ui.add_enabled_ui(d.cfg.usb_mode != UsbMode::Off, |ui| {
+                                    ui.label(K::UsbQueue.tr(lang));
+                                });
+                                ui.add_enabled(
+                                    d.cfg.usb_mode != UsbMode::Off,
+                                    egui::DragValue::new(&mut d.cfg.usb_queue_depth).range(1..=32),
+                                );
+                                ui.end_row();
+                            });
+                        ui.add_enabled_ui(d.cfg.usb_mode != UsbMode::Off, |ui| {
+                            ui.add_space(4.0);
+                            ui.checkbox(&mut d.cfg.usb_unbuffered, K::UsbUnbuffered.tr(lang));
+                            ui.add_enabled(
+                                !d.cfg.usb_unbuffered,
+                                egui::Checkbox::new(&mut d.cfg.usb_flush, K::UsbFlush.tr(lang)),
+                            );
+                            ui.checkbox(&mut d.cfg.usb_single_job, K::UsbSingle.tr(lang));
+                            let mem_mb = d.cfg.usb_block_kb as i64
+                                * (d.cfg.usb_queue_depth as i64 + 2)
+                                / 1024;
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ≈ {} MB",
+                                    K::UsbRamNote.tr(lang),
+                                    mem_mb
+                                ))
+                                .small()
+                                .color(p.weak),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        if ui.button(K::UsbPreset.tr(lang)).clicked() {
+                            d.cfg.usb_mode = UsbMode::Auto;
+                            d.cfg.usb_block_kb = 4096;
+                            d.cfg.usb_queue_depth = 4;
+                            d.cfg.usb_unbuffered = true;
+                            d.cfg.usb_flush = true;
+                            d.cfg.usb_single_job = true;
+                        }
                     }
                     Tab::Shell => {
                         ui.label(RichText::new(K::InterceptTitle.tr(lang)).strong());

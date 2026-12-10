@@ -12,6 +12,7 @@ use std::path::Path;
 
 use crate::common::*;
 use crate::copier::{Copier, CopyEvents};
+use crate::usb::{UsbMode, DEFAULT_BLOCK_KB, DEFAULT_QUEUE_DEPTH};
 
 pub const SECTION: &str = "SuperCopier2";
 pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
@@ -43,6 +44,18 @@ pub struct Config {
     pub copy_resume_no_age_verification: bool,
     pub save_security_on_copy: bool,
     pub save_security_on_move: bool,
+    /// Optimizaciones para copiar hacia memorias USB: cuándo se aplican.
+    pub usb_mode: UsbMode,
+    /// Tamaño de bloque (KB) con las optimizaciones USB activas.
+    pub usb_block_kb: i32,
+    /// Bloques en vuelo entre lectura y escritura con las optimizaciones USB activas.
+    pub usb_queue_depth: i32,
+    /// Escritura sin caché del sistema y directa al medio (Windows).
+    pub usb_unbuffered: bool,
+    /// Vaciar la caché al terminar cada fichero (solo si la escritura no es directa).
+    pub usb_flush: bool,
+    /// Una sola copia a la vez por cada unidad USB de destino (la aplica la interfaz).
+    pub usb_single_job: bool,
     /// Claves no usadas por el motor (se conservan al guardar).
     pub extra: BTreeMap<String, String>,
 }
@@ -76,6 +89,12 @@ impl Default for Config {
             copy_resume_no_age_verification: false,
             save_security_on_copy: false,
             save_security_on_move: false,
+            usb_mode: UsbMode::Off,
+            usb_block_kb: DEFAULT_BLOCK_KB,
+            usb_queue_depth: DEFAULT_QUEUE_DEPTH,
+            usb_unbuffered: true,
+            usb_flush: true,
+            usb_single_job: true,
             extra: BTreeMap::new(),
         }
     }
@@ -231,6 +250,20 @@ impl Config {
             }
             "SaveSecurityOnCopy" => set_opt(&mut self.save_security_on_copy, boolean()),
             "SaveSecurityOnMove" => set_opt(&mut self.save_security_on_move, boolean()),
+            "UsbMode" => set_opt(&mut self.usb_mode, int().and_then(UsbMode::from_i32)),
+            "UsbBlockKB" => {
+                if let Some(x) = int().filter(|x| (4..=65_536).contains(x)) {
+                    self.usb_block_kb = x
+                }
+            }
+            "UsbQueueDepth" => {
+                if let Some(x) = int().filter(|x| (1..=32).contains(x)) {
+                    self.usb_queue_depth = x
+                }
+            }
+            "UsbUnbuffered" => set_opt(&mut self.usb_unbuffered, boolean()),
+            "UsbFlush" => set_opt(&mut self.usb_flush, boolean()),
+            "UsbSingleJob" => set_opt(&mut self.usb_single_job, boolean()),
             other => {
                 self.extra.insert(other.to_string(), v.to_string());
             }
@@ -305,6 +338,12 @@ impl Config {
         );
         kv("SaveSecurityOnCopy", b(self.save_security_on_copy).into());
         kv("SaveSecurityOnMove", b(self.save_security_on_move).into());
+        kv("UsbMode", self.usb_mode.to_i32().to_string());
+        kv("UsbBlockKB", self.usb_block_kb.to_string());
+        kv("UsbQueueDepth", self.usb_queue_depth.to_string());
+        kv("UsbUnbuffered", b(self.usb_unbuffered).into());
+        kv("UsbFlush", b(self.usb_flush).into());
+        kv("UsbSingleJob", b(self.usb_single_job).into());
         for (k, v) in &self.extra {
             kv(k, v.clone());
         }
@@ -353,6 +392,11 @@ impl Config {
         copier.throttle_enabled = self.throttle_enabled;
         copier.throttle_speed_limit_kb = self.throttle_speed_limit.max(1) as i64;
         copier.throttle_interval_ms = self.copy_throttle_interval.max(1) as u64;
+        copier.usb_mode = self.usb_mode;
+        copier.usb_block_size = self.usb_block_kb.clamp(4, 65_536) as usize * 1024;
+        copier.usb_queue_depth = self.usb_queue_depth.clamp(1, 32) as usize;
+        copier.usb_unbuffered = self.usb_unbuffered;
+        copier.usb_flush = self.usb_flush;
     }
 }
 
@@ -379,6 +423,26 @@ mod tests {
         let back = Config::parse(&text);
         assert_eq!(c, back);
         assert_eq!(back.extra.get("TrayIcon").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn usb_options_roundtrip_and_validate() {
+        let c = Config {
+            usb_mode: UsbMode::Auto,
+            usb_block_kb: 8192,
+            usb_queue_depth: 6,
+            usb_unbuffered: false,
+            usb_flush: false,
+            usb_single_job: false,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&c.to_ini()), c);
+        // valores fuera de rango o inválidos: se conservan los de por defecto
+        let bad = Config::parse(
+            "[SuperCopier2]\nUsbMode=9\nUsbBlockKB=1\nUsbQueueDepth=0\nUsbFlush=quizá\n",
+        );
+        assert_eq!(bad, Config::default());
+        assert_eq!(Config::default().usb_mode, UsbMode::Off);
     }
 
     #[test]

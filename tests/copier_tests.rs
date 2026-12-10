@@ -838,3 +838,140 @@ fn add_command_appends_files_mid_run() {
     assert_eq!(s.copied_count, 3);
     assert_eq!(fs::read(t.p("dst/late.bin")).unwrap(), b"late");
 }
+
+// ---------------------------------------------------------------------------
+// Optimizaciones para USB
+// ---------------------------------------------------------------------------
+
+use supercopier::usb::UsbMode;
+
+fn usb_copier(ev: Ev, mode: UsbMode, unbuffered: bool, flush: bool, depth: usize) -> Copier<Ev> {
+    let mut c = new_copier(ev);
+    c.usb_mode = mode;
+    c.usb_block_size = 8192;
+    c.usb_queue_depth = depth;
+    c.usb_unbuffered = unbuffered;
+    c.usb_flush = flush;
+    c
+}
+
+#[test]
+fn usb_mode_copies_every_size_exactly() {
+    // tamaños alrededor de los límites de sector (4096) y de bloque (8192)
+    let sizes = [
+        0usize, 1, 511, 4095, 4096, 4097, 8191, 8192, 8193, 12_288, 100_000, 1_000_003,
+    ];
+    for (unbuffered, flush, depth) in [
+        (true, true, 1),
+        (true, false, 4),
+        (false, true, 2),
+        (false, false, 8),
+    ] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.p("src")).unwrap();
+        fs::create_dir_all(t.p("dst")).unwrap();
+        for (i, n) in sizes.iter().enumerate() {
+            fs::write(t.p(&format!("src/f{i}.bin")), pattern(*n, i as u8)).unwrap();
+        }
+        let mut c = usb_copier(Ev::default(), UsbMode::Always, unbuffered, flush, depth);
+        assert!(c.add_base_list(base(&[t.p("src")]), &t.p("dst")));
+        let sum = c.run();
+        assert!(!sum.cancelled);
+        assert_eq!(sum.copied_count as usize, sizes.len());
+        for (i, n) in sizes.iter().enumerate() {
+            let got = fs::read(t.p(&format!("dst/src/f{i}.bin"))).unwrap();
+            assert_eq!(
+                got,
+                pattern(*n, i as u8),
+                "tamaño {n} (sin caché={unbuffered}, vaciar={flush}, cola={depth})"
+            );
+        }
+        // la fecha de modificación también se conserva
+        let m1 = fs::metadata(t.p("src/f9.bin")).unwrap().modified().unwrap();
+        let m2 = fs::metadata(t.p("dst/src/f9.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let d = m1
+            .duration_since(m2)
+            .unwrap_or_else(|e| e.duration())
+            .as_secs();
+        assert!(d <= 2);
+    }
+}
+
+#[test]
+fn usb_mode_resume_restarts_at_a_sector_boundary() {
+    let t = Tmp::new();
+    fs::create_dir_all(t.p("src")).unwrap();
+    fs::create_dir_all(t.p("dst")).unwrap();
+    let data = pattern(200_000, 7);
+    fs::write(t.p("src/big.bin"), &data).unwrap();
+    fs::write(t.p("dst/big.bin"), &data[..80_000]).unwrap();
+    let mt = fs::metadata(t.p("src/big.bin"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(t.p("dst/big.bin"))
+        .unwrap()
+        .set_modified(mt)
+        .unwrap();
+
+    let mut c = usb_copier(
+        Ev {
+            collision: Some(CollisionAction::Resume),
+            ..Default::default()
+        },
+        UsbMode::Always,
+        true,
+        true,
+        3,
+    );
+    c.add_base_list(base(&[t.p("src/big.bin")]), &t.p("dst"));
+    let s = c.run();
+
+    assert_eq!(fs::read(t.p("dst/big.bin")).unwrap(), data);
+    // 80 000 B → se reanuda en el sector anterior (19 × 4096 = 77 824)
+    assert_eq!(s.skipped_size, 77_824);
+    assert_eq!(s.copied_size, 200_000 - 77_824);
+}
+
+#[test]
+fn usb_auto_mode_without_usb_destination_behaves_normally() {
+    // fuera de Windows nunca se detecta una unidad USB: el modo automático no cambia nada
+    let t = Tmp::new();
+    make_tree(&t);
+    fs::create_dir_all(t.p("dst")).unwrap();
+    let mut c = usb_copier(Ev::default(), UsbMode::Auto, true, true, 4);
+    c.add_base_list(base(&[t.p("src")]), &t.p("dst"));
+    let s = c.run();
+    assert_eq!(s.copied_count, 4);
+    assert_eq!(
+        fs::read(t.p("dst/src/sub/b.bin")).unwrap(),
+        pattern(300_000, 1)
+    );
+}
+
+#[test]
+fn usb_mode_cancel_midway_removes_partial_and_does_not_hang() {
+    let t = Tmp::new();
+    fs::create_dir_all(t.p("src")).unwrap();
+    fs::create_dir_all(t.p("dst")).unwrap();
+    fs::write(t.p("src/big.bin"), pattern(2_000_000, 3)).unwrap();
+    let mut c = usb_copier(
+        Ev {
+            cancel_after_blocks: Some(3),
+            ..Default::default()
+        },
+        UsbMode::Always,
+        true,
+        true,
+        2,
+    );
+    c.add_base_list(base(&[t.p("src/big.bin")]), &t.p("dst"));
+    let s = c.run();
+    assert!(s.cancelled);
+    assert!(!t.p("dst/big.bin").exists());
+}

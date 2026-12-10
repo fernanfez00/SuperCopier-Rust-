@@ -6,6 +6,7 @@
 //! * [`copier`]: motor de copia con reanudación, colisiones, errores y límite de velocidad.
 //! * [`config`]: configuración (fichero INI).
 //! * [`loc`]: carga de ficheros de idioma `.lng` del original.
+//! * [`usb`]: optimizaciones para copiar hacia memorias USB (bloques alineados, modos).
 
 pub mod common;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod copier;
 pub mod fsops;
 pub mod lists;
 pub mod loc;
+pub mod usb;
 
 pub use common::{CollisionAction, CopyAction, CopyErrorAction, SizeUnit};
 pub use copier::{Copier, CopyEvents};

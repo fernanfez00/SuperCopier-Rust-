@@ -126,6 +126,39 @@ supercopier --load-list trabajo.scl                          # la ejecuta despu�
 `supercopier --help` muestra todas las opciones. Código de salida: `0` correcto, `1` hubo errores o se canceló,
 `2` error de uso. `Ctrl+C` cancela limpiamente (borra la copia incompleta salvo `--keep-unfinished`).
 
+## Optimizaciones para memorias USB
+
+En **Ajustes → USB** hay un grupo de opciones pensadas para copiar hacia memorias flash. Vienen
+desactivadas por defecto (`UsbMode=0`); la opción «Valores recomendados» las deja en modo
+automático con los valores de abajo.
+
+| Opción (clave del INI) | Por defecto | Qué hace |
+|---|---|---|
+| Aplicar (`UsbMode`) | Desactivado | `0` nunca · `1` solo si el destino es una unidad USB/extraíble (se detecta por unidad) · `2` siempre |
+| Tamaño del bloque (`UsbBlockKB`) | 4096 | Bloques grandes y secuenciales: lo que mejor escribe una memoria flash |
+| Bloques en cola (`UsbQueueDepth`) | 4 | Lectura adelantada: el origen se lee mientras la memoria escribe |
+| Escritura directa (`UsbUnbuffered`) | sí | En Windows abre el destino con `FILE_FLAG_NO_BUFFERING \| FILE_FLAG_WRITE_THROUGH` |
+| Vaciar caché por archivo (`UsbFlush`) | sí | Si no hay escritura directa, `FlushFileBuffers` al terminar cada archivo |
+| Una copia por unidad (`UsbSingleJob`) | sí | La interfaz no lanza dos copias a la vez hacia la misma unidad USB |
+
+Técnicas que se aplican cuando el modo USB está activo:
+
+* **Detección de unidad USB** (Windows): tipo de unidad «extraíble» o bus USB del dispositivo
+  (`IOCTL_STORAGE_QUERY_PROPERTY`), lo que incluye discos duros y SSD externos.
+* **Bloques de 4 MiB por defecto** con memoria alineada a 4096 bytes y una cola de lectura
+  adelantada de varios bloques; los bloques se reutilizan en vez de reservarse de nuevo.
+* **E/S directa** al destino: sin pasar por la caché del sistema, con escrituras alineadas a
+  sector. La última escritura de cada archivo se rellena con ceros y el archivo se recorta a su
+  tamaño real. Al reanudar, se retrocede al sector anterior para mantener la alineación. Si el
+  destino no admite E/S directa, se abre de forma normal.
+* **Pista de lectura secuencial** en el origen (`FILE_FLAG_SEQUENTIAL_SCAN`).
+* **Archivos pequeños sin hilo lector**: un archivo que cabe en un bloque se lee y escribe en el
+  mismo hilo (evita crear un hilo por archivo cuando hay miles).
+* **Una sola copia por unidad USB** en la interfaz; las copias hacia otras unidades siguen en
+  paralelo según «Copias simultáneas».
+
+Memoria usada por copia: tamaño de bloque × (bloques en cola + 2).
+
 ## Compilar
 
 Necesitas Rust estable reciente (la GUI usa egui 0.38, que pide Rust 1.95 o superior; el motor y la consola

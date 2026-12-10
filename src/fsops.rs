@@ -6,7 +6,7 @@
 //! detrás de `cfg(windows)`; en otras plataformas hay versiones neutras para
 //! poder ejecutar las pruebas en Linux/macOS.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -128,14 +128,48 @@ pub fn enable_privilege(name: &str) -> io::Result<()> {
     imp::enable_privilege(name)
 }
 
+/// ¿El volumen que contiene `path` es una unidad USB o extraíble?
+///
+/// En Windows se considera USB si el sistema la marca como extraíble o si el bus del dispositivo
+/// es USB (así se reconocen también los discos duros y SSD externos, que Windows declara como
+/// "fijos"). En otras plataformas devuelve siempre `false`.
+pub fn is_usb_volume(path: &Path) -> bool {
+    imp::is_usb_volume(path)
+}
+
+/// Abre un fichero de origen para lectura. Con `sequential` se avisa al sistema de que se leerá
+/// de principio a fin (`FILE_FLAG_SEQUENTIAL_SCAN` en Windows): mejor lectura adelantada.
+pub fn open_source(path: &Path, sequential: bool) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    imp::source_flags(&mut o, sequential);
+    o.open(path)
+}
+
+/// Abre (o crea) un fichero de destino para escribir. Con `resume` no se trunca. Con `direct` se
+/// pide E/S sin caché y con escritura directa al medio (`FILE_FLAG_NO_BUFFERING |
+/// FILE_FLAG_WRITE_THROUGH` en Windows): quien use esto debe escribir con memoria, posiciones y
+/// longitudes alineadas (véase [`crate::usb::IO_ALIGN`]). En otras plataformas `direct` no cambia
+/// nada.
+pub fn open_dest(path: &Path, resume: bool, direct: bool) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create(true).truncate(!resume);
+    if direct {
+        imp::direct_flags(&mut o);
+    }
+    o.open(path)
+}
+
 // ---------------------------------------------------------------------------
 // Windows
 // ---------------------------------------------------------------------------
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
+    use std::fs::OpenOptions;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
     use std::ptr::{null, null_mut};
 
@@ -151,12 +185,22 @@ mod imp {
         SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetFileAttributesW, GetVolumePathNameW, SetFileAttributesW,
-        FILE_ATTRIBUTE_NORMAL, INVALID_FILE_ATTRIBUTES,
+        BusTypeUsb, CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
+        GetVolumePathNameW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
+        FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+        STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcessToken, SetPriorityClass,
     };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
 
     fn wide(p: &Path) -> Vec<u16> {
         p.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -297,6 +341,86 @@ mod imp {
         String::from_utf16_lossy(&buf[..n])
     }
 
+    pub fn source_flags(o: &mut OpenOptions, sequential: bool) {
+        if sequential {
+            o.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+        }
+    }
+
+    pub fn direct_flags(o: &mut OpenOptions) {
+        o.custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+    }
+
+    /// Bus del dispositivo de la unidad `X:` (`STORAGE_BUS_TYPE`), si se puede consultar.
+    fn bus_is_usb(letter: char) -> bool {
+        let dev = wide_str(&format!("\\\\.\\{letter}:"));
+        // SAFETY: `dev` es una cadena UTF-16 terminada en NUL; con acceso 0 solo se consultan
+        // propiedades del dispositivo (no hacen falta permisos de administrador).
+        let h = unsafe {
+            CreateFileW(
+                dev.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == -1 {
+            return false;
+        }
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        // Búfer alineado a 8 bytes para poder leer el STORAGE_DEVICE_DESCRIPTOR.
+        let mut out = [0u64; 128];
+        let mut returned = 0u32;
+        // SAFETY: `query` y `out` viven durante la llamada y las longitudes indicadas son las de
+        // cada búfer; `h` es un manejador válido que se cierra justo después.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const _ as *const _,
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                out.as_mut_ptr() as *mut _,
+                std::mem::size_of_val(&out) as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        // SAFETY: `h` es el manejador abierto arriba.
+        unsafe { CloseHandle(h) };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+            return false;
+        }
+        // SAFETY: el sistema escribió un STORAGE_DEVICE_DESCRIPTOR completo (se comprobó
+        // `returned`) y `out` está alineado a 8 bytes.
+        let desc = unsafe { &*(out.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+        desc.BusType == BusTypeUsb
+    }
+
+    pub fn is_usb_volume(path: &Path) -> bool {
+        let root = volume_name(path);
+        let w = wide_str(&root);
+        // SAFETY: cadena UTF-16 terminada en NUL válida durante la llamada.
+        let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
+        if kind == DRIVE_REMOVABLE {
+            return true;
+        }
+        if kind != DRIVE_FIXED {
+            return false; // red, CD, disco RAM, desconocido
+        }
+        let mut chars = root.chars();
+        match (chars.next(), chars.next()) {
+            (Some(l), Some(':')) if l.is_ascii_alphabetic() => bus_is_usb(l.to_ascii_uppercase()),
+            _ => false,
+        }
+    }
+
     pub fn set_process_priority(class: u32) -> io::Result<()> {
         // SAFETY: GetCurrentProcess devuelve un pseudo-handle siempre válido.
         let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
@@ -348,9 +472,17 @@ mod imp {
 // ---------------------------------------------------------------------------
 #[cfg(not(windows))]
 mod imp {
-    use std::fs;
+    use std::fs::{self, OpenOptions};
     use std::io;
     use std::path::Path;
+
+    pub fn source_flags(_o: &mut OpenOptions, _sequential: bool) {}
+
+    pub fn direct_flags(_o: &mut OpenOptions) {}
+
+    pub fn is_usb_volume(_path: &Path) -> bool {
+        false
+    }
 
     pub fn clear_attributes(path: &Path) -> io::Result<()> {
         let meta = fs::metadata(path)?;

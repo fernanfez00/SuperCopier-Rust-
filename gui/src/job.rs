@@ -1,7 +1,7 @@
 //! Trabajos de copia: cada uno corre en su propio hilo con el motor `supercopier`
 //! y comparte su estado con la interfaz mediante `Arc<Shared>`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use supercopier::common::*;
 use supercopier::config::Config;
 use supercopier::copier::*;
+use supercopier::fsops;
 use supercopier::lists::{BaseItem, BaseList};
+use supercopier::usb::UsbMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -596,6 +598,8 @@ pub fn format_duration(d: Duration) -> String {
 pub struct JobManager {
     pub jobs: Vec<Job>,
     next_id: u64,
+    /// Volúmenes ya consultados para saber si son USB (se vacía al quedar la cola sin esperas).
+    usb_cache: HashMap<String, bool>,
 }
 
 impl JobManager {
@@ -618,10 +622,46 @@ impl JobManager {
     }
 
     /// Arranca trabajos en cola mientras haya hueco.
+    ///
+    /// Con las optimizaciones USB activas y "una sola copia por unidad USB" marcada, un trabajo
+    /// espera si ya hay otro copiando hacia la misma unidad USB: varias escrituras a la vez en
+    /// una memoria flash se estorban y bajan la velocidad total. Los trabajos hacia otras
+    /// unidades no se ven afectados.
     pub fn pump(&mut self, max_parallel: usize, w: &WorkerCfg) {
-        let free = max_parallel.max(1).saturating_sub(self.running());
-        for j in self.jobs.iter_mut().filter(|j| !j.started).take(free) {
+        let mut free = max_parallel.max(1).saturating_sub(self.running());
+        if !self.jobs.iter().any(|j| !j.started) {
+            self.usb_cache.clear();
+            return;
+        }
+        let serialize = w.cfg.usb_single_job && w.cfg.usb_mode != UsbMode::Off;
+        let mut busy: Vec<String> = Vec::new();
+        if serialize && free > 0 {
+            let running: Vec<PathBuf> = self
+                .jobs
+                .iter()
+                .filter(|j| j.started && !is_done(j))
+                .map(|j| j.spec.dest.clone())
+                .collect();
+            for d in running {
+                if let Some(v) = usb_volume(&mut self.usb_cache, &d, w.cfg.usb_mode) {
+                    busy.push(v);
+                }
+            }
+        }
+        for j in self.jobs.iter_mut().filter(|j| !j.started) {
+            if free == 0 {
+                break;
+            }
+            if serialize {
+                if let Some(v) = usb_volume(&mut self.usb_cache, &j.spec.dest, w.cfg.usb_mode) {
+                    if busy.contains(&v) {
+                        continue; // otra copia ya escribe en esta unidad USB
+                    }
+                    busy.push(v);
+                }
+            }
             start(j, w.clone());
+            free -= 1;
         }
     }
 
@@ -652,6 +692,23 @@ impl JobManager {
     pub fn remove(&mut self, id: u64) {
         self.jobs.retain(|j| j.id != id || !is_done(j));
     }
+}
+
+/// Volumen de `dest` si las optimizaciones USB se le aplican (siempre, o solo si es una unidad
+/// USB en modo automático). Los trabajos sin destino fijo (listas de copia) no cuentan.
+fn usb_volume(cache: &mut HashMap<String, bool>, dest: &Path, mode: UsbMode) -> Option<String> {
+    if dest.as_os_str().is_empty() {
+        return None;
+    }
+    let vol = fsops::volume_name(dest);
+    let usb = match mode {
+        UsbMode::Off => false,
+        UsbMode::Always => true,
+        UsbMode::Auto => *cache
+            .entry(vol.clone())
+            .or_insert_with(|| fsops::is_usb_volume(dest)),
+    };
+    usb.then_some(vol)
 }
 
 pub fn is_done(j: &Job) -> bool {
