@@ -202,7 +202,7 @@ pub fn app_icon_rgba(size: u32) -> Vec<u8> {
 
 // ------------------------------------------------------------------ dibujo
 
-use eframe::egui::{Painter, Pos2, Rect, Response, Sense, Shape, Ui};
+use eframe::egui::{Painter, Pos2, Rect, Sense, Shape, Ui};
 
 /// Barra de progreso con degradado naranja, brillo y un tirador al final (como la maqueta).
 pub fn gradient_bar(ui: &mut Ui, frac: f32, height: f32, color: Color32, track: Color32) {

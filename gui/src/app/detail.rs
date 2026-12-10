@@ -557,7 +557,6 @@ impl App {
     }
 
     fn tab_copy_list(&mut self, ui: &mut Ui, v: &View) {
-        let p = palette(ui.visuals().dark_mode);
         if self.sel_job != v.id {
             self.sel_job = v.id;
             self.sel_rows.clear();
@@ -667,10 +666,7 @@ impl App {
         {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::hover());
             let mut x = rect.min.x;
-            for (w, k) in cols
-                .iter()
-                .zip([K::Source, K::ColSize, K::ColStatus])
-            {
+            for (w, k) in cols.iter().zip([K::Source, K::ColSize, K::ColStatus]) {
                 ui.painter().text(
                     egui::pos2(x + 2.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
