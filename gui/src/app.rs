@@ -129,6 +129,8 @@ pub struct App {
     sel_job: u64,
     tabs: HashMap<u64, detail::DetailTab>,
     collapsed: HashSet<u64>,
+    dialog_size: Option<egui::Vec2>,
+    restore_size: Option<egui::Vec2>,
     sys: SysInfo,
     last_sys: Instant,
     last_title: String,
@@ -288,6 +290,8 @@ impl App {
             sel_job: 0,
             tabs: HashMap::new(),
             collapsed: HashSet::new(),
+            dialog_size: None,
+            restore_size: None,
             sys: SysInfo::default(),
             last_sys: Instant::now() - Duration::from_secs(5),
             last_title: String::new(),
@@ -791,7 +795,7 @@ impl App {
                 answer = Some((CollisionAction::OverwriteIfDifferent, None));
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if let Some(e) = self.rename_buf.get_mut(&id) {
                 ui.add(egui::TextEdit::singleline(&mut e.2).desired_width(180.0));
             }
@@ -872,7 +876,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .min_width(520.0)
+            .min_width(360.0)
             .show(ctx, |ui| {
                 ui.label(RichText::new(K::Sources.tr(lang)).strong());
                 egui::Frame::new()
@@ -886,7 +890,7 @@ impl App {
                         }
                         let mut remove = None;
                         egui::ScrollArea::vertical()
-                            .max_height(160.0)
+                            .max_height(90.0)
                             .show(ui, |ui| {
                                 for (i, s) in dlg.sources.iter().enumerate() {
                                     ui.horizontal(|ui| {
@@ -921,7 +925,7 @@ impl App {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut dlg.path_input)
                             .hint_text(K::PathHint.tr(lang))
-                            .desired_width(340.0),
+                            .desired_width(250.0),
                     );
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (ui.button(K::AddPath.tr(lang)).clicked() || enter)
@@ -937,7 +941,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(RichText::new(K::DestFolder.tr(lang)).strong());
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut dlg.dest).desired_width(380.0));
+                    ui.add(egui::TextEdit::singleline(&mut dlg.dest).desired_width(270.0));
                     if ui.button(K::Browse.tr(lang)).clicked() {
                         if let Some(f) = shell::pick_folder() {
                             dlg.dest = f.to_string_lossy().into_owned();
@@ -1025,7 +1029,8 @@ impl App {
                 });
                 ui.separator();
                 let d = &mut dlg.draft;
-                match dlg.tab {
+                let scroll = egui::ScrollArea::vertical().max_height(330.0);
+                scroll.show(ui, |ui| match dlg.tab {
                     Tab::General => {
                         egui::Grid::new("g_general")
                             .num_columns(2)
@@ -1376,7 +1381,7 @@ impl App {
                             });
                         }
                     }
-                }
+                });
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_button(ui, K::Save.tr(lang)).clicked() {
@@ -1453,7 +1458,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_width(420.0)
+            .max_width(360.0)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.image((self.logo.id(), egui::vec2(72.0, 72.0)));
@@ -1557,6 +1562,35 @@ impl App {
         }
     }
 
+    /// Agranda la ventana compacta mientras hay un diálogo abierto y la restaura al cerrarlo.
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        let want = if self.settings_dlg.is_some() {
+            // tamaño del diálogo de configuración de SuperCopier2 (607×394) más el título
+            Some(egui::vec2(607.0, 440.0))
+        } else if self.new_copy.is_some() || self.show_about || self.confirm_exit {
+            Some(egui::vec2(408.0, 409.0))
+        } else {
+            None
+        };
+        if want == self.dialog_size {
+            return;
+        }
+        self.dialog_size = want;
+        let current = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        let target = match want {
+            Some(size) => {
+                if self.restore_size.is_none() {
+                    self.restore_size = current;
+                }
+                Some(self.restore_size.map_or(size, |old| old.max(size)))
+            }
+            None => self.restore_size.take(),
+        };
+        if let Some(size) = target {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+    }
+
     fn handle_close(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
             return;
@@ -1591,6 +1625,7 @@ impl eframe::App for App {
         self.central(ui);
 
         self.drop_overlay(&ctx);
+        self.fit_window(&ctx);
         self.dialog_new_copy(&ctx);
         self.dialog_settings(&ctx);
         self.dialog_about(&ctx);

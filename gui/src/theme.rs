@@ -9,7 +9,6 @@ use crate::settings::ThemePref;
 pub const ACCENT: Color32 = Color32::from_rgb(240, 110, 64);
 pub const ACCENT_DARK: Color32 = Color32::from_rgb(214, 86, 42);
 pub const YELLOW: Color32 = Color32::from_rgb(234, 179, 64);
-pub const RED_BTN: Color32 = Color32::from_rgb(190, 68, 62);
 pub const OK: Color32 = Color32::from_rgb(34, 197, 94);
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
@@ -283,7 +282,6 @@ pub enum Icon {
     Cross,
     Drive,
     Folder,
-    Arrow,
     Chevron(bool),
 }
 
@@ -377,11 +375,6 @@ pub fn paint_icon(p: &Painter, c: Pos2, icon: Icon, col: Color32) {
                 col,
             );
         }
-        Icon::Arrow => {
-            p.line_segment([c + v(-s, 0.0), c + v(s, 0.0)], st);
-            p.line_segment([c + v(s * 0.3, -s * 0.7), c + v(s, 0.0)], st);
-            p.line_segment([c + v(s * 0.3, s * 0.7), c + v(s, 0.0)], st);
-        }
         Icon::Chevron(open) => {
             let d = if open { -1.0 } else { 1.0 };
             p.line_segment(
@@ -394,57 +387,6 @@ pub fn paint_icon(p: &Painter, c: Pos2, icon: Icon, col: Color32) {
             );
         }
     }
-}
-
-/// Botón con icono dibujado a la izquierda y texto, de tamaño fijo (barras de herramientas).
-pub fn icon_button_w(
-    ui: &mut Ui,
-    icon: Icon,
-    label: &str,
-    enabled: bool,
-    width: f32,
-    height: f32,
-) -> Response {
-    let size = egui::vec2(width, height);
-    let (rect, resp) = ui.allocate_exact_size(
-        size,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let dark = ui.visuals().dark_mode;
-    let hov = resp.hovered() && enabled;
-    let fill = if hov {
-        ui.visuals().widgets.hovered.bg_fill
-    } else {
-        ui.visuals().widgets.inactive.bg_fill
-    };
-    let p = ui.painter();
-    p.rect_filled(
-        rect,
-        8,
-        if enabled {
-            fill
-        } else {
-            fill.gamma_multiply(0.5)
-        },
-    );
-    let col = if enabled {
-        palette(dark).text
-    } else {
-        palette(dark).weak.gamma_multiply(0.7)
-    };
-    paint_icon(p, Pos2::new(rect.min.x + 18.0, rect.center().y), icon, col);
-    p.text(
-        Pos2::new(rect.min.x + 32.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(14.0),
-        col,
-    );
-    resp
 }
 
 #[cfg(test)]

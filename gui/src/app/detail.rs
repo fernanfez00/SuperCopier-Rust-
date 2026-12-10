@@ -10,7 +10,7 @@ use supercopier::copier::{MoveTo, QueueCmd};
 
 use super::*;
 use crate::i18n::fmt;
-use crate::theme::{gradient_bar, icon_button_w, paint_icon, sparkline, Icon, RED_BTN, YELLOW};
+use crate::theme::{gradient_bar, paint_icon, sparkline, Icon, YELLOW};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum DetailTab {
@@ -44,49 +44,28 @@ fn error_key(a: CopyErrorAction) -> K {
     }
 }
 
-/// Botón de la barra lateral: todos con el mismo ancho y alto.
-fn toolbar_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> egui::Response {
-    let w = ui.available_width();
-    icon_button_w(ui, icon, label, enabled, w, 25.0)
-}
-
-/// Botón grande con color de relleno propio e icono dibujado.
-fn big_button(
-    ui: &mut Ui,
-    icon: Icon,
-    label: &str,
-    fill: Color32,
-    fg: Color32,
-    enabled: bool,
-) -> egui::Response {
-    let w = label.chars().count() as f32 * 8.2 + 50.0;
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(w, 36.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let mut f = if resp.hovered() && enabled {
-        fill.gamma_multiply(1.12)
+/// Botón pequeño solo con icono; el texto aparece al pasar el ratón.
+fn mini_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
     } else {
-        fill
+        Sense::hover()
     };
-    if !enabled {
-        f = f.gamma_multiply(0.45);
-    }
-    let p = ui.painter();
-    p.rect_filled(rect, 9, f);
-    paint_icon(p, egui::pos2(rect.min.x + 20.0, rect.center().y), icon, fg);
-    p.text(
-        egui::pos2(rect.min.x + 36.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(15.0),
-        fg,
-    );
-    resp
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), sense);
+    let p = palette(ui.visuals().dark_mode);
+    let fill = if resp.hovered() && enabled {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    let col = if enabled {
+        p.text
+    } else {
+        p.weak.gamma_multiply(0.5)
+    };
+    ui.painter().rect_filled(rect, 5, fill);
+    paint_icon(ui.painter(), rect.center(), icon, col);
+    resp.on_hover_text(tip)
 }
 
 impl App {
@@ -176,36 +155,38 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .inner_margin(Margin::symmetric(18, 12)),
+                    .inner_margin(Margin::symmetric(8, 5)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.image((self.logo.id(), egui::vec2(38.0, 38.0)));
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(self.t(K::AppName)).size(19.0).strong());
-                        ui.label(RichText::new(summary).small().color(p.weak));
-                    });
+                    if primary_button(ui, &format!("+  {}", self.t(K::NewCopy))).clicked() {
+                        self.open_new_copy(Vec::new());
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(self.t(K::About)).clicked() {
-                            self.show_about = true;
-                        }
-                        if ui.button(self.t(K::Settings)).clicked() {
-                            self.settings_dlg = Some(SettingsDlg {
-                                draft: self.settings.clone(),
-                                tab: Tab::General,
-                                autostart: shell::autostart_get(),
-                            });
-                        }
-                        if ui.button(self.t(K::Paste)).clicked() {
-                            self.paste_button();
-                        }
-                        if ui.button(self.t(K::LoadList)).clicked() {
-                            self.load_list_job();
-                        }
-                        if primary_button(ui, &format!("+  {}", self.t(K::NewCopy))).clicked() {
-                            self.open_new_copy(Vec::new());
-                        }
+                        ui.menu_button("☰", |ui| {
+                            if ui.button(self.t(K::Paste)).clicked() {
+                                self.paste_button();
+                                ui.close();
+                            }
+                            if ui.button(self.t(K::LoadList)).clicked() {
+                                self.load_list_job();
+                                ui.close();
+                            }
+                            if ui.button(self.t(K::Settings)).clicked() {
+                                self.settings_dlg = Some(SettingsDlg {
+                                    draft: self.settings.clone(),
+                                    tab: Tab::General,
+                                    autostart: shell::autostart_get(),
+                                });
+                                ui.close();
+                            }
+                            if ui.button(self.t(K::About)).clicked() {
+                                self.show_about = true;
+                                ui.close();
+                            }
+                        });
+                        let text = RichText::new(summary).small().color(p.weak);
+                        ui.add(egui::Label::new(text).truncate());
                     });
                 });
             });
@@ -262,7 +243,7 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .inner_margin(Margin::symmetric(18, 8)),
+                    .inner_margin(Margin::symmetric(8, 3)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -293,7 +274,7 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .inner_margin(Margin::symmetric(18, 0)),
+                    .inner_margin(Margin::symmetric(8, 0)),
             )
             .show(ui, |ui| {
                 ui.add_space(4.0);
@@ -312,19 +293,14 @@ impl App {
                         .map(|v| v.id);
                     self.selected = pick;
                 }
-                if views.len() > 1 {
-                    self.job_strip(ui, &views);
-                }
-                let Some(v) = views.iter().find(|v| Some(v.id) == self.selected) else {
-                    return;
-                };
                 let mut actions = Vec::new();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width() - 6.0);
-                        self.job_detail(ui, v, &mut actions);
-                        ui.add_space(12.0);
+                        for v in &views {
+                            ui.push_id(v.id, |ui| self.job_card(ui, v, &mut actions));
+                        }
                     });
                 for a in actions {
                     match a {
@@ -338,10 +314,10 @@ impl App {
 
     fn empty_state(&mut self, ui: &mut Ui) {
         let p = palette(ui.visuals().dark_mode);
-        ui.add_space(ui.available_height() * 0.22);
+        ui.add_space(ui.available_height() * 0.08);
         ui.vertical_centered(|ui| {
             ui.add(
-                egui::Image::new((self.logo.id(), egui::vec2(84.0, 84.0)))
+                egui::Image::new((self.logo.id(), egui::vec2(48.0, 48.0)))
                     .tint(Color32::from_white_alpha(150)),
             );
             ui.add_space(6.0);
@@ -364,68 +340,11 @@ impl App {
         });
     }
 
-    /// Tira de trabajos (solo si hay más de uno).
-    fn job_strip(&mut self, ui: &mut Ui, views: &[View]) {
-        let p = palette(ui.visuals().dark_mode);
-        egui::ScrollArea::horizontal()
-            .id_salt("job_strip")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for v in views {
-                        let sel = Some(v.id) == self.selected;
-                        let col = match v.phase {
-                            Phase::Finished if v.errors => WARN,
-                            Phase::Finished => OK,
-                            Phase::Cancelled | Phase::Queued => p.weak,
-                            _ => ACCENT,
-                        };
-                        let text = format!("{}  {:.0}%", v.title, v.frac * 100.0);
-                        let resp = egui::Frame::new()
-                            .fill(if sel { p.card } else { p.bg })
-                            .stroke(Stroke::new(1.0, if sel { col } else { p.card_stroke }))
-                            .corner_radius(10)
-                            .inner_margin(Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(text).color(if sel {
-                                    p.text
-                                } else {
-                                    p.weak
-                                }));
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if resp.clicked() {
-                            self.selected = Some(v.id);
-                        }
-                    }
-                });
-            });
-        ui.add_space(8.0);
-    }
-
-    fn path_box(&self, ui: &mut Ui, width: f32, icon: Icon, label: K, path: &str) {
-        let p = palette(ui.visuals().dark_mode);
-        ui.allocate_ui(egui::vec2(width, 50.0), |ui| {
-            egui::Frame::new()
-                .fill(p.card)
-                .stroke(Stroke::new(1.0, p.card_stroke))
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(14, 12))
-                .show(ui, |ui| {
-                    ui.set_width(width - 30.0);
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 20.0), Sense::hover());
-                        paint_icon(ui.painter(), r.center(), icon, p.weak);
-                        ui.label(RichText::new(self.t(label)).color(p.weak));
-                        ui.add(egui::Label::new(RichText::new(path).strong()).truncate());
-                    });
-                });
-        });
-    }
-
-    fn job_detail(&mut self, ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
+    /// Una copia en la lista: dos líneas y barra; la elegida se despliega con sus detalles.
+    fn job_card(&mut self, ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
         let p = palette(ui.visuals().dark_mode);
         let done = matches!(v.phase, Phase::Finished | Phase::Cancelled);
+        let open = self.selected == Some(v.id) && !self.collapsed.contains(&v.id);
         let accent = match v.phase {
             Phase::Finished if v.errors => WARN,
             Phase::Finished => OK,
@@ -433,205 +352,150 @@ impl App {
             _ if v.paused => YELLOW,
             _ => ACCENT,
         };
+        let stroke = if v.prompt.is_some() {
+            WARN
+        } else if open {
+            accent
+        } else {
+            p.card_stroke
+        };
+        let mut toggle = false;
 
-        // --- Desde → A
-        let w = ui.available_width();
-        let box_w = ((w - 56.0) / 2.0).max(140.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            self.path_box(ui, box_w, Icon::Drive, K::FromLabel, &v.src_label);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 50.0), Sense::hover());
-            paint_icon(ui.painter(), r.center(), Icon::Arrow, p.weak);
-            self.path_box(
-                ui,
-                box_w,
-                Icon::Folder,
-                K::ToLabel,
-                &v.dest.to_string_lossy(),
-            );
-        });
-        ui.add_space(10.0);
-
-        // --- tarjeta de progreso
         egui::Frame::new()
             .fill(p.card)
-            .stroke(Stroke::new(
-                1.0,
-                if v.prompt.is_some() {
-                    WARN
-                } else {
-                    p.card_stroke
-                },
-            ))
-            .corner_radius(14)
-            .inner_margin(Margin::symmetric(20, 16))
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let pct = v.frac * 100.0;
-                match v.phase {
-                    Phase::Queued | Phase::Listing => {
-                        let t = if v.phase == Phase::Queued {
-                            K::PhaseQueued
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let tip = if open {
+                            K::CollapseDetails
                         } else {
-                            K::PhaseListing
+                            K::ExpandDetails
                         };
-                        ui.label(RichText::new(self.t(t)).size(23.0).strong());
-                        if !v.listing_dir.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&v.listing_dir).small().color(p.weak),
-                                )
-                                .truncate(),
-                            );
+                        if mini_button(ui, Icon::Chevron(open), self.t(tip), true).clicked() {
+                            toggle = true;
                         }
-                        gradient_bar(ui, 0.0, 12.0, accent, p.track);
-                    }
-                    _ => {
-                        let head = if done {
-                            let state = if v.phase == Phase::Finished {
-                                K::PhaseDone
-                            } else {
-                                K::PhaseCancelled
-                            };
-                            format!(
-                                "{} • {}",
-                                self.t(state),
-                                fill(self.t(K::TotalWord), &size_str(v.total_size))
-                            )
-                        } else {
-                            format!(
-                                "{} • {} • {}",
-                                fill(self.t(K::PctComplete), &format!("{pct:.0}")),
-                                fill(self.t(K::TotalWord), &size_str(v.total_size)),
-                                fmt(
-                                    self.t(K::FileXofY),
-                                    &[
-                                        &(v.files_done + 1).min(v.files_total.max(1)).to_string(),
-                                        &v.files_total.to_string()
-                                    ]
-                                )
-                            )
-                        };
-                        ui.label(RichText::new(head).size(23.0).strong());
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if !done && !v.cur_src.as_os_str().is_empty() {
-                                ui.label(RichText::new(file_name(&v.cur_src)).strong());
-                                ui.label(
-                                    RichText::new(format!("({})", size_str(v.file_size)))
-                                        .color(p.weak),
-                                );
+                        if done {
+                            if mini_button(ui, Icon::Cross, self.t(K::Remove), true).clicked() {
+                                actions.push(Action::Remove(v.id));
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let eta = if v.paused { None } else { v.eta };
-                                let txt = if done {
-                                    format_duration(v.elapsed)
-                                } else {
-                                    format!(
-                                        "{:.0}% • {}",
-                                        pct,
-                                        fill(
-                                            self.t(K::InlineRemaining),
-                                            &eta.map(format_hms)
-                                                .unwrap_or_else(|| "--:--:--".into())
-                                        )
-                                    )
-                                };
-                                ui.label(RichText::new(txt).color(p.weak));
-                            });
-                        });
-                        gradient_bar(ui, v.frac, 12.0, accent, p.track);
-                        ui.horizontal(|ui| {
-                            let sp = if v.paused || done {
-                                self.t(K::PhasePaused).to_string()
+                        } else {
+                            if mini_button(ui, Icon::Cross, self.t(K::Cancel), true).clicked() {
+                                actions.push(Action::Cancel(v.id));
+                            }
+                            let copying = v.phase == Phase::Copying;
+                            if mini_button(ui, Icon::Skip, self.t(K::SkipFile), copying).clicked() {
+                                v.shared.skip.store(true, Ordering::Relaxed);
+                            }
+                            let (icon, tip) = if v.paused {
+                                (Icon::Play, K::Resume)
                             } else {
-                                format!(
-                                    "{} ({} KB/s)",
-                                    speed_str(v.speed),
-                                    group3((v.speed / 1024.0) as i64)
-                                )
+                                (Icon::Pause, K::Pause)
                             };
-                            let sp = if done { String::new() } else { sp };
-                            ui.label(RichText::new(sp).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(egui::vec2(230.0, 36.0), Sense::hover());
-                                let n = v.speed_hist.len();
-                                let tail = &v.speed_hist[n.saturating_sub(60)..];
-                                sparkline(ui.painter(), rect, tail, accent);
-                            });
+                            if mini_button(ui, icon, self.t(tip), copying).clicked() {
+                                v.shared.pause.store(!v.paused, Ordering::Relaxed);
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let title = egui::Label::new(RichText::new(&v.title).strong())
+                                .truncate()
+                                .sense(Sense::click());
+                            if ui.add(title).clicked() {
+                                toggle = true;
+                            }
                         });
-                    }
-                }
-            });
-        ui.add_space(10.0);
+                    });
+                });
+                gradient_bar(ui, v.frac, 5.0, accent, p.track);
 
-        // --- pregunta pendiente (colisión / error / disco)
-        if let Some(prompt) = &v.prompt {
-            self.prompt_ui(ui, v, prompt);
-            ui.add_space(10.0);
-        }
-
-        // --- botones
-        let details_open = !self.collapsed.contains(&v.id);
-        ui.horizontal(|ui| {
-            if done {
-                if big_button(ui, Icon::Cross, self.t(K::Remove), p.card, p.text, true).clicked() {
-                    actions.push(Action::Remove(v.id));
-                }
-            } else {
-                if v.phase == Phase::Copying {
-                    let (icon, label) = if v.paused {
-                        (Icon::Play, self.t(K::Resume))
-                    } else {
-                        (Icon::Pause, self.t(K::Pause))
-                    };
-                    if big_button(ui, icon, label, YELLOW, Color32::from_rgb(40, 32, 12), true)
-                        .clicked()
-                    {
-                        v.shared.pause.store(!v.paused, Ordering::Relaxed);
+                let status = match v.phase {
+                    Phase::Queued => self.t(K::PhaseQueued).to_string(),
+                    Phase::Listing => self.t(K::PhaseListing).to_string(),
+                    Phase::Finished => format!(
+                        "{} • {} • {}",
+                        self.t(K::PhaseDone),
+                        fill(self.t(K::TotalWord), &size_str(v.total_size)),
+                        format_duration(v.elapsed)
+                    ),
+                    Phase::Cancelled => self.t(K::PhaseCancelled).to_string(),
+                    _ => {
+                        let speed = if v.paused {
+                            self.t(K::PhasePaused).to_string()
+                        } else {
+                            speed_str(v.speed)
+                        };
+                        let eta = if v.paused { None } else { v.eta };
+                        let eta = eta.map(format_hms).unwrap_or_else(|| "--:--:--".into());
+                        format!(
+                            "{} • {speed} • {}",
+                            fill(self.t(K::PctComplete), &format!("{:.0}", v.frac * 100.0)),
+                            fill(self.t(K::InlineRemaining), &eta)
+                        )
                     }
-                    if big_button(ui, Icon::Skip, self.t(K::SkipFile), p.card, p.text, true)
-                        .clicked()
-                    {
-                        v.shared.skip.store(true, Ordering::Relaxed);
-                    }
-                }
-                if big_button(
-                    ui,
-                    Icon::Cross,
-                    self.t(K::Cancel),
-                    RED_BTN,
-                    Color32::WHITE,
-                    true,
-                )
-                .clicked()
-                {
-                    actions.push(Action::Cancel(v.id));
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if details_open {
-                    self.t(K::CollapseDetails)
-                } else {
-                    self.t(K::ExpandDetails)
                 };
-                let resp = big_button(ui, Icon::Chevron(details_open), label, p.card, p.text, true);
-                if resp.clicked() {
-                    if details_open {
-                        self.collapsed.insert(v.id);
-                    } else {
-                        self.collapsed.remove(&v.id);
-                    }
+                let status = RichText::new(status).small().color(p.weak);
+                ui.add(egui::Label::new(status).truncate());
+
+                if let Some(prompt) = &v.prompt {
+                    ui.add_space(4.0);
+                    self.prompt_ui(ui, v, prompt);
+                }
+                if open {
+                    ui.separator();
+                    self.job_detail(ui, v, actions);
                 }
             });
-        });
+        ui.add_space(4.0);
 
-        if !details_open {
-            return;
+        if toggle {
+            if open {
+                self.collapsed.insert(v.id);
+            } else {
+                self.collapsed.remove(&v.id);
+            }
+            self.selected = Some(v.id);
         }
-        ui.add_space(12.0);
-        ui.separator();
+    }
+
+    fn path_line(&self, ui: &mut Ui, icon: Icon, label: K, path: &str) {
+        let p = palette(ui.visuals().dark_mode);
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
+            paint_icon(ui.painter(), r.center(), icon, p.weak);
+            ui.label(RichText::new(self.t(label)).small().color(p.weak));
+            ui.add(egui::Label::new(RichText::new(path).small()).truncate())
+                .on_hover_text(path);
+        });
+    }
+
+    fn job_detail(&mut self, ui: &mut Ui, v: &View, actions: &mut Vec<Action>) {
+        let p = palette(ui.visuals().dark_mode);
+        self.path_line(ui, Icon::Drive, K::FromLabel, &v.src_label);
+        self.path_line(ui, Icon::Folder, K::ToLabel, &v.dest.to_string_lossy());
+
+        if v.phase == Phase::Listing && !v.listing_dir.is_empty() {
+            let text = RichText::new(&v.listing_dir).small().color(p.weak);
+            ui.add(egui::Label::new(text).truncate());
+        }
+        if v.phase == Phase::Copying && !v.cur_src.as_os_str().is_empty() {
+            let count = fmt(
+                self.t(K::FileXofY),
+                &[
+                    &(v.files_done + 1).min(v.files_total.max(1)).to_string(),
+                    &v.files_total.to_string(),
+                ],
+            );
+            let text = format!(
+                "{count} • {} ({})",
+                file_name(&v.cur_src),
+                size_str(v.file_size)
+            );
+            ui.add(egui::Label::new(RichText::new(text).small()).truncate());
+        }
         ui.add_space(4.0);
         self.detail_tabs(ui, v, actions);
     }
@@ -656,11 +520,11 @@ impl App {
             (DetailTab::Graph, self.t(K::TabGraph).to_string()),
         ];
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 22.0;
+            ui.spacing_mut().item_spacing.x = 12.0;
             for (t, label) in items {
                 let sel = t == tab;
                 let resp = ui.add(
-                    egui::Label::new(RichText::new(label).strong().color(if sel {
+                    egui::Label::new(RichText::new(label).small().strong().color(if sel {
                         p.text
                     } else {
                         p.weak
@@ -682,7 +546,7 @@ impl App {
                 }
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(6.0);
 
         match tab {
             DetailTab::CopyList => self.tab_copy_list(ui, v),
@@ -718,108 +582,86 @@ impl App {
                 .all(|i| i.held);
         let sh = &v.shared;
 
-        ui.horizontal_top(|ui| {
-            // barra de herramientas
-            egui::Frame::new()
-                .fill(p.card)
-                .stroke(Stroke::new(1.0, p.card_stroke))
-                .corner_radius(12)
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(158.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if toolbar_button(ui, Icon::Up, self.t(K::MoveUp), has_sel).clicked() {
-                            sh.send(QueueCmd::Move {
-                                ids: ids.clone(),
-                                to: MoveTo::Up,
-                            });
-                        }
-                        if toolbar_button(ui, Icon::Down, self.t(K::MoveDown), has_sel).clicked() {
-                            sh.send(QueueCmd::Move {
-                                ids: ids.clone(),
-                                to: MoveTo::Down,
-                            });
-                        }
-                        if toolbar_button(ui, Icon::Top, self.t(K::MoveTop), has_sel).clicked() {
-                            sh.send(QueueCmd::Move {
-                                ids: ids.clone(),
-                                to: MoveTo::Top,
-                            });
-                        }
-                        if toolbar_button(ui, Icon::Bottom, self.t(K::MoveBottom), has_sel)
-                            .clicked()
-                        {
-                            sh.send(QueueCmd::Move {
-                                ids: ids.clone(),
-                                to: MoveTo::Bottom,
-                            });
-                        }
-                        if toolbar_button(ui, Icon::Plus, self.t(K::AddFile), editing).clicked() {
-                            let sources = shell::pick_files();
-                            if !sources.is_empty() {
-                                sh.send(QueueCmd::Add {
-                                    sources,
-                                    dest: v.dest.clone(),
-                                });
-                            }
-                        }
-                        if toolbar_button(ui, Icon::Folder, self.t(K::AddDir), editing).clicked() {
-                            if let Some(d) = shell::pick_folder() {
-                                sh.send(QueueCmd::Add {
-                                    sources: vec![d],
-                                    dest: v.dest.clone(),
-                                });
-                            }
-                        }
-                        if toolbar_button(ui, Icon::Minus, self.t(K::Remove), has_sel).clicked() {
-                            sh.send(QueueCmd::Remove(ids.clone()));
-                            self.sel_rows.clear();
-                        }
-                        ui.add_space(4.0);
-                        let can_io = editing && !matches!(v.phase, Phase::Queued);
-                        if toolbar_button(ui, Icon::Save, self.t(K::SaveQueue), can_io).clicked() {
-                            let path = shell::save_file("copia.scl")
-                                .unwrap_or_else(|| paths::data_dir().join("copia.scl"));
-                            sh.send(QueueCmd::Save(path));
-                        }
-                        if toolbar_button(ui, Icon::Load, self.t(K::LoadQueue), can_io).clicked() {
-                            if let Some(f) = shell::pick_files().into_iter().next() {
-                                sh.send(QueueCmd::Load(f));
-                            }
-                        }
-                        let (hold_icon, hold_label) = if all_held {
-                            (Icon::Play, K::ResumeSel)
-                        } else {
-                            (Icon::Pause, K::HoldSel)
-                        };
-                        if toolbar_button(ui, hold_icon, self.t(hold_label), has_sel).clicked() {
-                            sh.send(QueueCmd::Hold {
-                                ids: ids.clone(),
-                                hold: !all_held,
-                            });
-                        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+            if mini_button(ui, Icon::Up, self.t(K::MoveUp), has_sel).clicked() {
+                sh.send(QueueCmd::Move {
+                    ids: ids.clone(),
+                    to: MoveTo::Up,
+                });
+            }
+            if mini_button(ui, Icon::Down, self.t(K::MoveDown), has_sel).clicked() {
+                sh.send(QueueCmd::Move {
+                    ids: ids.clone(),
+                    to: MoveTo::Down,
+                });
+            }
+            if mini_button(ui, Icon::Top, self.t(K::MoveTop), has_sel).clicked() {
+                sh.send(QueueCmd::Move {
+                    ids: ids.clone(),
+                    to: MoveTo::Top,
+                });
+            }
+            if mini_button(ui, Icon::Bottom, self.t(K::MoveBottom), has_sel).clicked() {
+                sh.send(QueueCmd::Move {
+                    ids: ids.clone(),
+                    to: MoveTo::Bottom,
+                });
+            }
+            if mini_button(ui, Icon::Plus, self.t(K::AddFile), editing).clicked() {
+                let sources = shell::pick_files();
+                if !sources.is_empty() {
+                    sh.send(QueueCmd::Add {
+                        sources,
+                        dest: v.dest.clone(),
                     });
+                }
+            }
+            if mini_button(ui, Icon::Folder, self.t(K::AddDir), editing).clicked() {
+                if let Some(d) = shell::pick_folder() {
+                    sh.send(QueueCmd::Add {
+                        sources: vec![d],
+                        dest: v.dest.clone(),
+                    });
+                }
+            }
+            if mini_button(ui, Icon::Minus, self.t(K::Remove), has_sel).clicked() {
+                sh.send(QueueCmd::Remove(ids.clone()));
+                self.sel_rows.clear();
+            }
+            let can_io = editing && !matches!(v.phase, Phase::Queued);
+            if mini_button(ui, Icon::Save, self.t(K::SaveQueue), can_io).clicked() {
+                let path = shell::save_file("copia.scl")
+                    .unwrap_or_else(|| paths::data_dir().join("copia.scl"));
+                sh.send(QueueCmd::Save(path));
+            }
+            if mini_button(ui, Icon::Load, self.t(K::LoadQueue), can_io).clicked() {
+                if let Some(f) = shell::pick_files().into_iter().next() {
+                    sh.send(QueueCmd::Load(f));
+                }
+            }
+            let (hold_icon, hold_label) = if all_held {
+                (Icon::Play, K::ResumeSel)
+            } else {
+                (Icon::Pause, K::HoldSel)
+            };
+            if mini_button(ui, hold_icon, self.t(hold_label), has_sel).clicked() {
+                sh.send(QueueCmd::Hold {
+                    ids: ids.clone(),
+                    hold: !all_held,
                 });
-
-            // tabla
-            let table_w = ui.available_width();
-            egui::Frame::new()
-                .fill(p.card)
-                .stroke(Stroke::new(1.0, p.card_stroke))
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.set_width(table_w - 22.0);
-                    ui.vertical(|ui| self.pending_table(ui, v, table_w - 22.0));
-                });
+            }
         });
+        ui.add_space(3.0);
+
+        let width = ui.available_width();
+        self.pending_table(ui, v, width);
     }
 
     fn pending_table(&mut self, ui: &mut Ui, v: &View, width: f32) {
         let p = palette(ui.visuals().dark_mode);
-        let cols = [0.40, 0.13, 0.31, 0.16].map(|f| (width * f).floor());
-        let row_h = 26.0;
+        let cols = [0.54, 0.22, 0.24].map(|f| (width * f).floor());
+        let row_h = 20.0;
 
         // cabecera (se pinta como las filas para que las columnas coincidan)
         {
@@ -827,13 +669,13 @@ impl App {
             let mut x = rect.min.x;
             for (w, k) in cols
                 .iter()
-                .zip([K::Source, K::ColSize, K::Destination, K::ColStatus])
+                .zip([K::Source, K::ColSize, K::ColStatus])
             {
                 ui.painter().text(
                     egui::pos2(x + 2.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     self.t(k),
-                    egui::FontId::proportional(14.5),
+                    egui::FontId::proportional(12.0),
                     p.text,
                 );
                 x += w;
@@ -853,7 +695,7 @@ impl App {
         let mut clicked: Option<u64> = None;
 
         egui::ScrollArea::vertical()
-            .max_height(220.0)
+            .max_height(120.0)
             .auto_shrink([false, true])
             .id_salt(("rows", v.id))
             .show(ui, |ui| {
@@ -875,15 +717,9 @@ impl App {
                     } else {
                         (self.t(K::StatusWaiting), p.weak)
                     };
-                    let dest_dir = it
-                        .dest
-                        .parent()
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .unwrap_or_default();
                     let cells = [
                         (file_name(&it.src), p.text),
                         (size_str(it.size), p.text),
-                        (dest_dir, p.text),
                         (status.to_string(), scol),
                     ];
                     let mut x = rect.min.x;
@@ -892,17 +728,18 @@ impl App {
                             egui::pos2(x + 2.0, rect.min.y),
                             egui::vec2(cw - 8.0, row_h),
                         );
-                        let galley_text = elide(&text, (cw / 7.2) as usize);
+                        let galley_text = elide(&text, (cw / 6.2) as usize);
                         ui.painter().text(
                             egui::pos2(cell.min.x, cell.center().y),
                             egui::Align2::LEFT_CENTER,
                             galley_text,
-                            egui::FontId::proportional(14.0),
+                            egui::FontId::proportional(12.0),
                             col,
                         );
                         x += cw;
                     }
-                    resp.clone().on_hover_text(it.src.to_string_lossy());
+                    let tip = format!("{}\n→ {}", it.src.display(), it.dest.display());
+                    resp.clone().on_hover_text(tip);
                     if resp.clicked() {
                         clicked = Some(it.id);
                     }
@@ -955,7 +792,7 @@ impl App {
                     ui.label(RichText::new(self.t(K::NoErrors)).color(p.weak));
                 } else {
                     egui::ScrollArea::vertical()
-                        .max_height(220.0)
+                        .max_height(120.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for e in &v.log {
@@ -994,7 +831,7 @@ impl App {
                 ui.add_space(6.0);
                 egui::Grid::new(("opts", v.id))
                     .num_columns(2)
-                    .spacing([18.0, 12.0])
+                    .spacing([8.0, 6.0])
                     .show(ui, |ui| {
                         ui.label(self.t(K::DefaultCollision));
                         let mut col = v.policies.collision;
@@ -1039,6 +876,7 @@ impl App {
 
                         ui.label(self.t(K::SpeedLimit));
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 100.0;
                             let mut on = v.throttle_on;
                             if ui.checkbox(&mut on, "").changed() {
                                 sh.throttle_on.store(on, Ordering::Relaxed);
@@ -1099,7 +937,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 150.0), Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 80.0), Sense::hover());
                 let painter = ui.painter();
                 painter.rect_filled(rect, 8, p.bg);
                 for i in 1..4 {
@@ -1141,24 +979,6 @@ fn source_label(spec: &JobSpec, many: &str) -> String {
     }
 }
 
-/// `1,234` con separadores de miles.
-#[allow(unknown_lints, clippy::manual_is_multiple_of)]
-fn group3(n: i64) -> String {
-    let s = n.abs().to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
-}
-
 /// `HH:MM:SS` (la maqueta usa siempre tres campos).
 fn format_hms(d: Duration) -> String {
     let s = d.as_secs();
@@ -1185,8 +1005,6 @@ mod tests {
 
     #[test]
     fn helpers() {
-        assert_eq!(group3(4978), "4,978");
-        assert_eq!(group3(12), "12");
         assert_eq!(format_hms(Duration::from_secs(378)), "00:06:18");
         assert_eq!(elide("abcdefghij", 20), "abcdefghij");
         assert!(elide("a_very_long_file_name.iso", 12).contains('…'));
