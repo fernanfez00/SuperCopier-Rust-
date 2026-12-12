@@ -8,7 +8,8 @@ use crate::settings::ThemePref;
 
 pub const ACCENT: Color32 = Color32::from_rgb(240, 110, 64);
 pub const ACCENT_DARK: Color32 = Color32::from_rgb(214, 86, 42);
-pub const YELLOW: Color32 = Color32::from_rgb(234, 179, 64);
+pub const YELLOW: Color32 = Color32::from_rgb(0xea, 0xb3, 0x46);
+pub const RED_BTN: Color32 = Color32::from_rgb(0xd3, 0x43, 0x3b);
 pub const OK: Color32 = Color32::from_rgb(34, 197, 94);
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
@@ -27,6 +28,12 @@ fn compact_active() -> bool {
 pub struct Palette {
     pub bg: Color32,
     pub card: Color32,
+    /// Botones y píldoras secundarias.
+    pub elevated: Color32,
+    /// Fondo del cajón de detalles.
+    pub drawer: Color32,
+    /// Fondo de la barra de estado.
+    pub footer: Color32,
     pub card_stroke: Color32,
     pub text: Color32,
     pub weak: Color32,
@@ -35,16 +42,23 @@ pub struct Palette {
 
 pub fn palette(dark: bool) -> Palette {
     if dark && compact_active() {
+        // paleta del diseño HTML: --bg-window, --bg-card, --bg-elevated, --border-subtle...
         Palette {
-            bg: Color32::from_rgb(24, 26, 31),
-            card: Color32::from_rgb(31, 34, 40),
-            card_stroke: Color32::from_rgb(45, 49, 57),
-            text: Color32::from_rgb(241, 243, 245),
-            weak: Color32::from_rgb(148, 155, 166),
-            track: Color32::from_rgb(43, 48, 58),
+            bg: Color32::from_rgb(0x18, 0x1a, 0x1f),
+            card: Color32::from_rgb(0x1f, 0x22, 0x28),
+            elevated: Color32::from_rgb(0x25, 0x28, 0x30),
+            drawer: Color32::from_rgb(0x16, 0x18, 0x1d),
+            footer: Color32::from_rgb(0x15, 0x17, 0x1b),
+            card_stroke: Color32::from_rgb(0x2b, 0x2f, 0x38),
+            text: Color32::from_rgb(0xf3, 0xf4, 0xf6),
+            weak: Color32::from_rgb(0x8b, 0x92, 0x9e),
+            track: Color32::from_rgb(0x2b, 0x2f, 0x38),
         }
     } else if dark {
         Palette {
+            elevated: Color32::from_rgb(40, 44, 52),
+            drawer: Color32::from_rgb(19, 21, 25),
+            footer: Color32::from_rgb(18, 20, 24),
             bg: Color32::from_rgb(22, 24, 28),
             card: Color32::from_rgb(32, 35, 41),
             card_stroke: Color32::from_rgb(52, 56, 66),
@@ -54,6 +68,9 @@ pub fn palette(dark: bool) -> Palette {
         }
     } else {
         Palette {
+            elevated: Color32::from_rgb(238, 235, 232),
+            drawer: Color32::from_rgb(236, 233, 230),
+            footer: Color32::from_rgb(236, 233, 230),
             bg: Color32::from_rgb(243, 241, 239),
             card: Color32::from_rgb(255, 255, 255),
             card_stroke: Color32::from_rgb(228, 224, 220),
@@ -176,12 +193,21 @@ pub fn app_icon_rgba(size: u32) -> Vec<u8> {
         for xi in 0..size {
             let (x, y) = (xi as f32 + 0.5, yi as f32 + 0.5);
             let t = ((x + y) / (2.0 * s)).clamp(0.0, 1.0);
-            // degradado azul -> turquesa
-            let base = [
-                (37.0 + (20.0 - 37.0) * t),
-                (99.0 + (184.0 - 99.0) * t),
-                (235.0 + (166.0 - 235.0) * t),
-            ];
+            // degradado del diseño: #38bdf8 -> #2563eb (55 %) -> #1d4ed8
+            let (c0, c1, c2) = (
+                [56.0, 189.0, 248.0],
+                [37.0, 99.0, 235.0],
+                [29.0, 78.0, 216.0],
+            );
+            let base: Vec<f32> = (0..3)
+                .map(|k| {
+                    if t < 0.55 {
+                        c0[k] + (c1[k] - c0[k]) * (t / 0.55)
+                    } else {
+                        c1[k] + (c2[k] - c1[k]) * ((t - 0.55) / 0.45)
+                    }
+                })
+                .collect();
             let bg = cover(sdf(x, y, s / 2.0, s / 2.0, s / 2.0, s / 2.0, s * 0.22));
 
             // hoja de atrás (translúcida) y de delante (blanca)
@@ -204,38 +230,6 @@ pub fn app_icon_rgba(size: u32) -> Vec<u8> {
 
 use eframe::egui::{Painter, Pos2, Rect, Sense, Shape, Ui};
 
-/// Barra de progreso con degradado naranja, brillo y un tirador al final (como la maqueta).
-pub fn gradient_bar(ui: &mut Ui, frac: f32, height: f32, color: Color32, track: Color32) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height + 8.0),
-        Sense::hover(),
-    );
-    let bar = Rect::from_center_size(rect.center(), egui::vec2(rect.width() - height, height));
-    let p = ui.painter();
-    let r = (height / 2.0) as u8;
-    p.rect_filled(bar, r, track);
-    let frac = frac.clamp(0.0, 1.0);
-    let w = bar.width() * frac;
-    if w > 0.5 {
-        let fill = Rect::from_min_size(bar.min, egui::vec2(w.max(height), height));
-        p.rect_filled(fill, r, color.gamma_multiply(0.85));
-        // degradado: la mitad superior más clara
-        let top = Rect::from_min_size(fill.min, egui::vec2(fill.width(), height * 0.5));
-        p.rect_filled(top, r, Color32::from_white_alpha(28));
-    }
-    // tirador
-    let cx = bar.min.x + (w.max(height * 0.5)).min(bar.width());
-    let c = Pos2::new(cx, bar.center().y);
-    p.circle_filled(c, height * 1.1, color.gamma_multiply(0.22));
-    p.circle_filled(c, height * 0.62, color);
-    p.circle_stroke(
-        c,
-        height * 0.62,
-        Stroke::new(1.0, Color32::from_white_alpha(120)),
-    );
-}
-
-/// Mini gráfica de velocidad (línea con relleno suave).
 pub fn sparkline(painter: &Painter, rect: Rect, samples: &[f32], color: Color32) {
     if samples.len() < 2 || rect.width() < 4.0 {
         painter.line_segment(
@@ -255,15 +249,88 @@ pub fn sparkline(painter: &Painter, rect: Rect, samples: &[f32], color: Color32)
             Pos2::new(x, y)
         })
         .collect();
-    let mut fill = pts.clone();
-    fill.push(Pos2::new(rect.max.x, rect.max.y));
-    fill.push(Pos2::new(rect.min.x, rect.max.y));
-    painter.add(Shape::convex_polygon(
-        fill,
-        color.gamma_multiply(0.10),
-        Stroke::NONE,
-    ));
-    painter.add(Shape::line(pts, Stroke::new(1.6, color)));
+    // relleno degradado: opaco arriba (34 %) y casi transparente abajo (2 %), como el SVG del diseño
+    let top = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 87);
+    let bot = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 5);
+    let mut mesh = egui::Mesh::default();
+    for w in pts.windows(2) {
+        let base = mesh.vertices.len() as u32;
+        let (a, b) = (w[0], w[1]);
+        mesh.colored_vertex(a, top);
+        mesh.colored_vertex(b, top);
+        mesh.colored_vertex(Pos2::new(b.x, rect.max.y), bot);
+        mesh.colored_vertex(Pos2::new(a.x, rect.max.y), bot);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::line(pts, Stroke::new(1.4, color)));
+}
+
+/// Barra del archivo en curso: 6 px, coral, con el tirador circular luminoso del diseño.
+/// `pulse` anima suavemente el brillo (transferencia activa).
+pub fn knob_bar(ui: &mut Ui, frac: f32, color: Color32, track: Color32, pulse: bool) {
+    let h = 6.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::hover());
+    let bar = Rect::from_center_size(rect.center(), egui::vec2(rect.width() - 10.0, h));
+    let p = ui.painter();
+    p.rect_filled(bar, 3, track);
+    let frac = frac.clamp(0.0, 1.0);
+    let w = bar.width() * frac;
+    let fill = Rect::from_min_size(bar.min, egui::vec2(w.max(h), h));
+    p.rect_filled(fill, 3, color);
+    let t = ui.input(|i| i.time) as f32;
+    let a = if pulse {
+        0.9 + 0.1 * (t * std::f32::consts::TAU / 1.8).sin()
+    } else {
+        0.7
+    };
+    let c = Pos2::new(bar.min.x + w.max(h * 0.5), bar.center().y);
+    // brillo exterior (box-shadow del CSS: 0 0 10px coral y anillo de 2.5 px)
+    p.circle_filled(c, 9.0, color.gamma_multiply(0.10 * a));
+    p.circle_filled(c, 7.0, color.gamma_multiply(0.22 * a));
+    let inner = Color32::from_rgb(
+        color.r().saturating_add(20),
+        color.g().saturating_add(32),
+        color.b().saturating_add(32),
+    );
+    p.circle_filled(c, 5.0, inner);
+    p.circle_stroke(c, 5.0, Stroke::new(1.0, Color32::from_white_alpha(205)));
+}
+
+/// Barra del progreso total: 4,5 px con degradado coral → ámbar.
+pub fn total_bar(ui: &mut Ui, frac: f32, track: Color32) {
+    let h = 4.5;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2, track);
+    let frac = frac.clamp(0.0, 1.0);
+    let w = (rect.width() * frac).max(if frac > 0.0 { h } else { 0.0 });
+    if w <= 0.0 {
+        return;
+    }
+    let c0 = Color32::from_rgb(0xd9, 0x5b, 0x2b);
+    let c1 = Color32::from_rgb(0xeb, 0x6b, 0x3b);
+    let c2 = Color32::from_rgb(0xea, 0xb3, 0x46);
+    let x0 = rect.min.x;
+    let (y0, y1) = (rect.min.y, rect.max.y);
+    // tres paradas: 0 %, 65 %, 100 % del relleno
+    let stops = [(0.0, c0), (0.65, c1), (1.0, c2)];
+    let mut mesh = egui::Mesh::default();
+    for s in stops {
+        let x = x0 + w * s.0;
+        mesh.colored_vertex(Pos2::new(x, y0), s.1);
+        mesh.colored_vertex(Pos2::new(x, y1), s.1);
+    }
+    for k in 0..2u32 {
+        let b = k * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    p.add(Shape::mesh(mesh));
+    // extremos redondeados
+    p.circle_filled(Pos2::new(x0 + h * 0.5, rect.center().y), h * 0.5, c0);
+    p.circle_filled(Pos2::new(x0 + w - h * 0.5, rect.center().y), h * 0.5, c2);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -282,6 +349,7 @@ pub enum Icon {
     Cross,
     Drive,
     Folder,
+    Arrow,
     Chevron(bool),
 }
 
@@ -358,6 +426,11 @@ pub fn paint_icon(p: &Painter, c: Pos2, icon: Icon, col: Color32) {
         Icon::Cross => {
             p.line_segment([c + v(-s * 0.8, -s * 0.8), c + v(s * 0.8, s * 0.8)], st);
             p.line_segment([c + v(-s * 0.8, s * 0.8), c + v(s * 0.8, -s * 0.8)], st);
+        }
+        Icon::Arrow => {
+            p.line_segment([c + v(-s, 0.0), c + v(s, 0.0)], st);
+            p.line_segment([c + v(s * 0.3, -s * 0.7), c + v(s, 0.0)], st);
+            p.line_segment([c + v(s * 0.3, s * 0.7), c + v(s, 0.0)], st);
         }
         Icon::Drive => {
             p.rect_filled(Rect::from_center_size(c, v(s * 2.6, s * 1.5)), 3, col);

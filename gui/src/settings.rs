@@ -30,6 +30,8 @@ pub struct Settings {
     /// `None` = automático.
     pub lang_pref: Option<Lang>,
     pub theme: ThemePref,
+    /// Usar la barra de título del sistema en vez de la propia del diseño.
+    pub native_frame: bool,
     pub keep_in_tray: bool,
     pub max_parallel: usize,
     pub end_action: EndAction,
@@ -42,7 +44,8 @@ impl Default for Settings {
         Settings {
             cfg: Config::default(),
             lang_pref: None,
-            theme: ThemePref::Dark,
+            theme: ThemePref::Compact,
+            native_frame: false,
             keep_in_tray: true,
             max_parallel: 1,
             end_action: EndAction::RemoveIfOk,
@@ -90,6 +93,7 @@ impl Settings {
             intercept: flag(&cfg, "Gui.Intercept", d.intercept),
             lang_pref,
             theme,
+            native_frame: flag(&cfg, "Gui.NativeFrame", d.native_frame),
             max_parallel,
             end_action,
             cfg,
@@ -114,6 +118,10 @@ impl Settings {
             Some(l) => x.insert("Gui.Language".into(), l.code().into()),
             None => x.remove("Gui.Language"),
         };
+        x.insert(
+            "Gui.NativeFrame".into(),
+            (self.native_frame as u8).to_string(),
+        );
         x.insert(
             "Gui.Theme".into(),
             match self.theme {

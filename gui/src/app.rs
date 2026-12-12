@@ -74,8 +74,10 @@ pub(crate) struct View {
     listing_dir: String,
     cur_src: PathBuf,
     file_size: i64,
+    file_done: i64,
     frac: f32,
     total_size: i64,
+    total_done: i64,
     files_done: u32,
     files_total: u32,
     speed: f64,
@@ -85,6 +87,7 @@ pub(crate) struct View {
     throttle_on: bool,
     throttle_kb: i64,
     policies: Policies,
+    auto_close: bool,
     prompt: Option<Prompt>,
     pending: Vec<PendingItem>,
     speed_hist: Vec<f32>,
@@ -129,8 +132,9 @@ pub struct App {
     sel_job: u64,
     tabs: HashMap<u64, detail::DetailTab>,
     collapsed: HashSet<u64>,
-    dialog_size: Option<egui::Vec2>,
-    restore_size: Option<egui::Vec2>,
+    /// Alto del contenido de la vista principal (para ajustar la ventana).
+    content_h: f32,
+    applied_size: Option<egui::Vec2>,
     sys: SysInfo,
     last_sys: Instant,
     last_title: String,
@@ -290,8 +294,8 @@ impl App {
             sel_job: 0,
             tabs: HashMap::new(),
             collapsed: HashSet::new(),
-            dialog_size: None,
-            restore_size: None,
+            content_h: 0.0,
+            applied_size: None,
             sys: SysInfo::default(),
             last_sys: Instant::now() - Duration::from_secs(5),
             last_title: String::new(),
@@ -522,13 +526,23 @@ impl App {
                 toasts.push((fill(k.tr(self.lang), &title), c));
             }
             let age = g.finished.map(|f| f.elapsed()).unwrap_or_default();
-            let remove = match self.settings.end_action {
-                EndAction::Keep => false,
-                EndAction::Remove => age > Duration::from_secs(4),
-                EndAction::RemoveIfOk => {
-                    g.phase == Phase::Finished && !g.has_errors() && age > Duration::from_secs(4)
-                }
-            };
+            let per_job = j
+                .shared
+                .auto_close
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && g.phase == Phase::Finished
+                && !g.has_errors()
+                && age > Duration::from_secs(2);
+            let remove = per_job
+                || match self.settings.end_action {
+                    EndAction::Keep => false,
+                    EndAction::Remove => age > Duration::from_secs(4),
+                    EndAction::RemoveIfOk => {
+                        g.phase == Phase::Finished
+                            && !g.has_errors()
+                            && age > Duration::from_secs(4)
+                    }
+                };
             if remove {
                 to_remove.push(j.id);
             }
@@ -1119,6 +1133,7 @@ impl App {
                             });
                         ui.add_space(6.0);
                         ui.checkbox(&mut d.keep_in_tray, K::MinimizeToTray.tr(lang));
+                        ui.checkbox(&mut d.native_frame, K::NativeFrame.tr(lang));
                         if cfg!(windows) {
                             ui.checkbox(&mut dlg.autostart, K::StartWithWindows.tr(lang));
                         }
@@ -1515,7 +1530,7 @@ impl App {
         }
         let p = palette(ctx.global_style().visuals.dark_mode);
         egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -44.0])
+            .anchor(Align2::CENTER_TOP, [0.0, 44.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 for t in self.toasts.iter().rev().take(4) {
@@ -1526,7 +1541,7 @@ impl App {
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_max_width(360.0);
-                            ui.label(RichText::new(&t.text).color(p.text));
+                            ui.label(RichText::new(&t.text).size(11.5).color(p.text));
                         });
                 }
             });
@@ -1562,33 +1577,41 @@ impl App {
         }
     }
 
-    /// Agranda la ventana compacta mientras hay un diálogo abierto y la restaura al cerrarlo.
+    /// Ajusta el alto de la ventana al contenido (el ancho es fijo, como en el diseño) y la agranda
+    /// mientras hay un diálogo abierto.
     fn fit_window(&mut self, ctx: &egui::Context) {
-        let want = if self.settings_dlg.is_some() {
+        let chrome = detail::TITLE_H_PUB + detail::FOOTER_H_PUB;
+        let base_h = (chrome + self.content_h + 5.0).max(120.0);
+        let mut want = egui::vec2(detail::WIN_W, base_h.ceil());
+        if self.settings_dlg.is_some() {
             // tamaño del diálogo de configuración de SuperCopier2 (607×394) más el título
-            Some(egui::vec2(607.0, 440.0))
+            want = want.max(egui::vec2(607.0, 440.0));
         } else if self.new_copy.is_some() || self.show_about || self.confirm_exit {
-            Some(egui::vec2(408.0, 409.0))
-        } else {
-            None
-        };
-        if want == self.dialog_size {
+            want = want.max(egui::vec2(detail::WIN_W, 440.0));
+        }
+        if let Some(prev) = self.applied_size {
+            if (prev.x - want.x).abs() < 1.0 && (prev.y - want.y).abs() < 2.0 {
+                return;
+            }
+        }
+        self.applied_size = Some(want);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+    }
+
+    /// Borde de la ventana sin marco del sistema (el fondo redondeado lo pintan las propias barras).
+    fn paint_window_frame(&self, ctx: &egui::Context) {
+        if !self.custom_frame() {
             return;
         }
-        self.dialog_size = want;
-        let current = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-        let target = match want {
-            Some(size) => {
-                if self.restore_size.is_none() {
-                    self.restore_size = current;
-                }
-                Some(self.restore_size.map_or(size, |old| old.max(size)))
-            }
-            None => self.restore_size.take(),
-        };
-        if let Some(size) = target {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        }
+        let p = palette(ctx.global_style().visuals.dark_mode);
+        let rect = ctx.content_rect();
+        let top = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("window_border"));
+        ctx.layer_painter(top).rect_stroke(
+            rect.shrink(0.5),
+            detail::WIN_R_PUB,
+            Stroke::new(1.0, p.card_stroke),
+            egui::StrokeKind::Inside,
+        );
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
@@ -1606,6 +1629,20 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.custom_frame() {
+            [0.0, 0.0, 0.0, 0.0] // ventana transparente: las esquinas las redondea el diseño
+        } else {
+            let c = palette(true).bg;
+            [
+                c.r() as f32 / 255.0,
+                c.g() as f32 / 255.0,
+                c.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         {
             let mut slot = self.ctx_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1619,6 +1656,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_close(&ctx);
+        self.paint_window_frame(&ctx);
 
         self.header(ui);
         self.footer(ui);

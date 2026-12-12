@@ -219,9 +219,12 @@ fn main() -> eframe::Result {
         cfg!(windows) && (cli.minimized || matches!(cli.msg, Some(Msg::Stage { .. })));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SuperCopier2")
-            .with_inner_size([408.0, 409.0])
-            .with_min_inner_size([408.0, 169.0])
+            .with_title("SuperCopier Rust")
+            .with_inner_size([480.0, 330.0])
+            .with_min_inner_size([480.0, 120.0])
+            .with_resizable(false)
+            .with_decorations(settings.native_frame)
+            .with_transparent(!settings.native_frame)
             .with_icon(Arc::new(icon))
             .with_drag_and_drop(true)
             .with_visible(!start_hidden),

@@ -134,6 +134,8 @@ pub struct Shared {
     pub throttle_on: AtomicBool,
     pub throttle_kb: AtomicI64,
     pub skip: AtomicBool,
+    /// Quitar esta copia de la lista al terminar sin errores.
+    pub auto_close: AtomicBool,
     pub cmds: Mutex<Vec<QueueCmd>>,
     pub policies: Mutex<Policies>,
     pub inner: Mutex<Inner>,
@@ -145,6 +147,7 @@ impl Shared {
         let (throttle_on, throttle_kb) = (cfg.throttle_enabled, cfg.throttle_speed_limit as i64);
         Shared {
             skip: AtomicBool::new(false),
+            auto_close: AtomicBool::new(false),
             cmds: Mutex::new(Vec::new()),
             policies: Mutex::new(Policies {
                 collision: cfg.collision_action,
@@ -584,6 +587,7 @@ impl Inner {
 }
 
 /// `1:05:09` / `05:09`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 {

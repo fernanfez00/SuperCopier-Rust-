@@ -33,6 +33,17 @@ sigue intacto en la raíz del repositorio.
 - **Ajustes**: idioma (español/inglés/automático), tema oscuro/claro/sistema, copias simultáneas, acción al
   terminar, bloque de copia, atributos/permisos NTFS, patrones de renombrado, inicio con Windows.
 
+
+### Diseño de la ventana (basado en `SuperCopier_Rust.html`)
+
+Ventana compacta de 480 px con barra de título propia (icono, título, subtítulo con el resumen
+«Copiando 3 archivos • 64.85 / 190.73 MB • 34%», botones *Nueva / Pegar / Ajustes / Acerca de*, minimizar y cerrar),
+píldoras **Desde → A**, tarjeta con la barra del archivo en curso (con tirador luminoso) y la barra del progreso total
+(degradado coral → ámbar), velocidad con mini-gráfica, controles **Pausar / Saltar / Cancelar** y el botón
+**Mostrar/Ocultar detalles**, que despliega el cajón con las pestañas *Lista de copia, Registro de errores, Opciones y
+reglas* y *Gráfica de velocidad*. Hay tema oscuro (por defecto), claro y del sistema; en Ajustes se puede usar la barra
+de título de Windows en lugar de la propia.
+
 ### Uso desde el Explorador (sustituto del «secuestro» de copias del original)
 
 Windows no permite que un programa sin extensión de shell sustituya la copia nativa del Explorador, así que
