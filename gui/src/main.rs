@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod arke;
 mod i18n;
 mod job;
 mod paths;
@@ -30,6 +31,11 @@ USO:
   supercopier-gui --stage copy|move <RUTA>     Prepara un elemento para pegar (menú contextual)
   supercopier-gui --paste <CARPETA>            Pega en la carpeta lo preparado o el portapapeles
   supercopier-gui --copy|--move <ORIGEN>... --to <DESTINO>
+  supercopier-gui Copy|Move <ORIGEN|*LISTA>... <DESTINO>
+                                               Forma posicional del «programa de copia externo» de Arke
+                                               (*LISTA: fichero con una ruta por línea)
+  supercopier-gui --arke-command               Muestra la línea que hay que pegar en Arke para que
+                                               SuperCopier sustituya a su copiador
   supercopier-gui --install-shell | --uninstall-shell   Menú contextual del Explorador
   supercopier-gui --install-intercept [--install-intercept-all-users] | --uninstall-intercept
                                                  Interceptación automática de copias del Explorador
@@ -53,6 +59,23 @@ fn set_intercept_setting(on: bool) {
 }
 
 fn parse(args: Vec<String>) -> Parsed {
+    // Forma posicional de Arke: «Copy|Move origen... destino»
+    if let Some(parsed) = arke::parse(&args) {
+        return match parsed {
+            Ok(req) => Parsed::Run(Cli {
+                minimized: false,
+                msg: Some(Msg::Job {
+                    mode: req.mode,
+                    dest: req.dest,
+                    sources: req.sources,
+                }),
+            }),
+            Err(e) => {
+                eprintln!("{e}");
+                Parsed::Exit(2)
+            }
+        };
+    }
     let mut cli = Cli {
         minimized: false,
         msg: None,
@@ -65,6 +88,18 @@ fn parse(args: Vec<String>) -> Parsed {
                 return Parsed::Exit(0);
             }
             "--minimized" => cli.minimized = true,
+            "--arke-command" => {
+                return match std::env::current_exe() {
+                    Ok(exe) => {
+                        println!("{}", arke::arke_command(&exe));
+                        Parsed::Exit(0)
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        Parsed::Exit(1)
+                    }
+                };
+            }
             "--install-shell" => {
                 let lang = settings::Settings::load().lang();
                 return match shell::install(lang) {

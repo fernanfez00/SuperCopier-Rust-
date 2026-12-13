@@ -96,6 +96,33 @@ acción por defecto, así que el arrastre normal y el Ctrl+V acaban en SuperCopi
 - Aviso: el comportamiento exacto de Ctrl+V depende de la versión de Windows. Si en tu equipo el pegado no se
   intercepta, el arrastre sí, y siempre queda «Pegar con SuperCopier» del menú contextual.
 
+### Sustituir también al copiador de Arke
+
+Arke trae un **«programa de copia externo»** (Ajustes → Operaciones con archivos) al que
+entrega sus copias y movimientos en vez de ejecutarlos con su propio motor. SuperCopier entiende esa forma de
+llamada, así que basta con apuntarlo allí:
+
+1. Ejecuta `supercopier-gui --arke-command`: imprime la línea exacta con la ruta de tu `supercopier-gui.exe`.
+2. Pégala en Arke, en **Programa de copia externo**. Tiene este aspecto:
+
+   ```text
+   "C:\Ruta\supercopier-gui.exe" {op} *{list} {dest}
+   ```
+
+3. Listo: copiar y mover desde Arke (Ctrl+V, arrastrar, menús) abre SuperCopier. Si ya hay una copia hacia la
+   misma carpeta de destino, los archivos nuevos se añaden a su lista. Los conflictos de nombre los pregunta
+   SuperCopier.
+
+Detalles de la forma posicional (`supercopier-gui Copy|Move <ORIGEN|*LISTA>... <DESTINO>`):
+
+- `{op}` es obligatorio para que los **movimientos** también pasen a SuperCopier; sin él Arke los hace por su cuenta.
+- `*{list}` (lista en un fichero, una ruta por línea) no tiene límite de tamaño; con `{sources}` las rutas van como
+  argumentos y Windows las limita a unos 32 000 caracteres en total. Un origen que empieza por `*` se lee como lista
+  (una ruta de Windows no puede empezar por `*`).
+- Arke solo entrega rutas locales y de red; las de servidores (SFTP, WebDAV) las sigue copiando él.
+- Arke no espera a que termine: la ventana de SuperCopier lleva el progreso, y Arke actualiza sus listados al detectar
+  los cambios en disco. Arke no podrá deshacer estas copias (no las hizo él).
+
 ### Línea de órdenes de la GUI
 
 ```text
@@ -104,6 +131,8 @@ supercopier-gui --copy C:\Datos D:\Fotos --to E:\Backup
 supercopier-gui --move C:\Descargas\a.iso --to D:\ISOs
 supercopier-gui --stage copy "C:\ruta\archivo"    # prepara un elemento
 supercopier-gui --paste "D:\Destino"              # pega lo preparado o el portapapeles
+supercopier-gui Copy|Move C:\Datos D:\Fotos E:\Backup   # forma posicional (la que usa Arke)
+supercopier-gui --arke-command                    # línea para el «programa de copia externo» de Arke
 supercopier-gui --install-shell | --uninstall-shell
 supercopier-gui --install-intercept [--install-intercept-all-users] | --uninstall-intercept
 ```
