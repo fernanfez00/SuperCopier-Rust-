@@ -233,6 +233,7 @@ impl App {
                     title: j.spec.title(),
                     src_label: source_label(&j.spec, self.t(K::Sources)),
                     dest: j.spec.dest.clone(),
+                    dest_label: g.dest_label.clone(),
                     phase: g.phase,
                     paused: j.shared.pause.load(Ordering::Relaxed),
                     listing_dir: g.listing_dir.clone(),
@@ -282,30 +283,44 @@ impl App {
             .or_else(|| self.mgr.jobs.first())
     }
 
-    /// Subtítulo: «Copiando 3 archivos • 64.85 / 190.73 MB • 34%».
-    pub(super) fn summary_text(&self) -> String {
+    /// Nombre de la unidad de destino de un trabajo (o, si no hay, su título).
+    fn drive_of(&self, j: &Job, label: &str) -> String {
+        if !label.is_empty() {
+            label.to_string()
+        } else {
+            j.spec.title()
+        }
+    }
+
+    /// Estado para la barra de título: porcentaje total (si lo hay) y texto
+    /// «Copiando a YUNI 2 (G:)».
+    pub(super) fn status_parts(&self) -> (Option<f32>, String) {
         let Some(j) = self.shown_job() else {
-            return self.t(K::Ready).to_string();
+            return (None, self.t(K::Ready).to_string());
         };
         let g = j.shared.lock();
-        let files = if g.files_total == 1 {
-            self.t(K::SumFiles1).to_string()
-        } else {
-            fill(self.t(K::SumFilesN), &g.files_total.to_string())
+        let drive = self.drive_of(j, &g.dest_label);
+        let key = match g.phase {
+            Phase::Queued => K::StatQueuedFor,
+            Phase::Listing => K::StatPreparing,
+            Phase::Copying if j.spec.is_move => K::StatMovingTo,
+            Phase::Copying => K::StatCopyingTo,
+            Phase::Finished => K::StatDoneIn,
+            Phase::Cancelled => K::StatCancelledOn,
         };
-        let pct = format!("{:.0}", g.fraction() * 100.0);
-        match g.phase {
-            Phase::Queued => self.t(K::PhaseQueued).to_string(),
-            Phase::Listing => self.t(K::PhaseListing).to_string(),
-            Phase::Finished => fmt(self.t(K::SumDone), &[&files, &size_str(g.total_size)]),
-            Phase::Cancelled => fmt(
-                self.t(K::SumCancelled),
-                &[&pair_str(g.total_done, g.total_size)],
-            ),
-            Phase::Copying => fmt(
-                self.t(K::SumCopying),
-                &[&files, &pair_str(g.total_done, g.total_size), &pct],
-            ),
+        let pct = match g.phase {
+            Phase::Queued | Phase::Listing => None,
+            Phase::Finished => Some(1.0),
+            _ => Some(g.fraction()),
+        };
+        (pct, fill(self.t(key), &drive))
+    }
+
+    /// Texto completo para el título de la ventana del sistema: «51% • Copiando a YUNI 2 (G:)».
+    pub(super) fn summary_text(&self) -> String {
+        match self.status_parts() {
+            (Some(p), t) => format!("{:.0}% • {t}", p * 100.0),
+            (None, t) => t,
         }
     }
 
@@ -315,7 +330,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = palette(ui.visuals().dark_mode);
         let custom = self.custom_frame();
-        let summary = self.summary_text();
+        let (status_pct, status_txt) = self.status_parts();
         let paused = self
             .shown_job()
             .map(|j| j.shared.pause.load(Ordering::Relaxed) && !is_done(j))
@@ -434,13 +449,29 @@ impl App {
                                         );
                                     }
                                 });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&summary).size(10.0).color(p.weak),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(summary.clone());
+                                // un solo texto con dos estilos: «51% • Copiando a YUNI 2 (G:)».
+                                // El % va primero, así nunca queda recortado.
+                                let mut job = egui::text::LayoutJob::default();
+                                let fmt_of = |size: f32, color: Color32| egui::TextFormat {
+                                    font_id: egui::FontId::proportional(size),
+                                    color,
+                                    ..Default::default()
+                                };
+                                if let Some(pc) = status_pct {
+                                    job.append(
+                                        &format!("{:.0}%", pc * 100.0),
+                                        0.0,
+                                        fmt_of(11.5, ACCENT),
+                                    );
+                                    job.append(" • ", 0.0, fmt_of(10.5, p.weak));
+                                }
+                                job.append(
+                                    &status_txt,
+                                    0.0,
+                                    fmt_of(10.5, p.text.gamma_multiply(0.85)),
+                                );
+                                ui.add(egui::Label::new(job).truncate())
+                                    .on_hover_text(status_txt.clone());
                             });
                         });
                     });
@@ -675,7 +706,12 @@ impl App {
                             Phase::Cancelled | Phase::Queued => p.weak,
                             _ => ACCENT,
                         };
-                        let text = format!("{}  {:.0}%", elide(&v.title, 22), v.frac * 100.0);
+                        let drive = if v.dest_label.is_empty() {
+                            v.title.clone()
+                        } else {
+                            v.dest_label.clone()
+                        };
+                        let text = format!("{}  {:.0}%", elide(&drive, 24), v.frac * 100.0);
                         let w = text_w(ui, &text, 11.0) + 18.0;
                         let (rect, resp) =
                             ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
@@ -848,35 +884,30 @@ impl App {
                             _ => String::new(),
                         };
                         ui.label(RichText::new(right).size(10.5).color(p.weak));
+                        let (name, bytes) = match v.phase {
+                            Phase::Queued => (self.t(K::PhaseQueued).to_string(), String::new()),
+                            Phase::Listing => (self.t(K::PhaseListing).to_string(), String::new()),
+                            Phase::Finished => (self.t(K::PhaseDone).to_string(), String::new()),
+                            Phase::Cancelled => {
+                                (self.t(K::PhaseCancelled).to_string(), String::new())
+                            }
+                            Phase::Copying if v.cur_src.as_os_str().is_empty() => {
+                                (self.t(K::PhaseListing).to_string(), String::new())
+                            }
+                            Phase::Copying => (
+                                file_name(&v.cur_src),
+                                format!("({})", pair_str(v.file_done, v.file_size)),
+                            ),
+                        };
+                        // los tamaños van pegados a la derecha; el nombre (largo) se recorta con «…»
+                        if !bytes.is_empty() {
+                            ui.label(RichText::new(bytes).size(10.5).color(p.weak));
+                        }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let (name, bytes) = match v.phase {
-                                Phase::Queued => {
-                                    (self.t(K::PhaseQueued).to_string(), String::new())
-                                }
-                                Phase::Listing => {
-                                    (self.t(K::PhaseListing).to_string(), String::new())
-                                }
-                                Phase::Finished => {
-                                    (self.t(K::PhaseDone).to_string(), String::new())
-                                }
-                                Phase::Cancelled => {
-                                    (self.t(K::PhaseCancelled).to_string(), String::new())
-                                }
-                                Phase::Copying if v.cur_src.as_os_str().is_empty() => {
-                                    (self.t(K::PhaseListing).to_string(), String::new())
-                                }
-                                Phase::Copying => (
-                                    file_name(&v.cur_src),
-                                    format!("({})", pair_str(v.file_done, v.file_size)),
-                                ),
-                            };
                             ui.add(
                                 egui::Label::new(RichText::new(name).size(12.0).strong())
                                     .truncate(),
                             );
-                            if !bytes.is_empty() {
-                                ui.label(RichText::new(bytes).size(10.5).color(p.weak));
-                            }
                         });
                     });
                 });
@@ -901,17 +932,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let eta = if v.paused { None } else { v.eta };
-                        let tail = if done {
-                            pair_str(v.total_done, v.total_size)
-                        } else {
-                            format!(
-                                "{} • {}",
-                                pair_str(v.total_done, v.total_size),
-                                hms_or_dash(eta)
-                            )
-                        };
-                        ui.label(RichText::new(tail).size(10.5).color(p.weak));
-                        ui.label(RichText::new("•").size(10.5).color(p.weak));
+                        if !done {
+                            ui.label(RichText::new(hms_or_dash(eta)).size(10.5).color(p.weak));
+                            ui.label(RichText::new("•").size(10.5).color(p.weak));
+                        }
                         ui.label(
                             RichText::new(format!("{:.0}%", v.frac * 100.0))
                                 .size(10.5)
@@ -928,6 +952,8 @@ impl App {
                                     }),
                                     &v.files_total.to_string(),
                                 )
+                            } else if v.files_total == 0 {
+                                String::new()
                             } else {
                                 fmt(
                                     self.t(K::FileXofY),
@@ -937,20 +963,46 @@ impl App {
                                     ],
                                 )
                             };
+                            let head = if counter.is_empty() {
+                                self.t(K::TotalProgress).to_string()
+                            } else {
+                                format!("{} • {}", self.t(K::TotalProgress), counter)
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} • {}",
-                                        self.t(K::TotalProgress),
-                                        counter
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text.gamma_multiply(0.85)),
+                                    RichText::new(head)
+                                        .size(11.0)
+                                        .color(p.text.gamma_multiply(0.85)),
                                 )
                                 .truncate(),
                             );
                         });
                     });
+                });
+                // total copiado, bien visible: «850.20 MB copiados de 1.25 GB»
+                let show_total =
+                    matches!(v.phase, Phase::Copying | Phase::Finished | Phase::Cancelled);
+                ui.horizontal(|ui| {
+                    if !show_total {
+                        return;
+                    }
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new(size_str(v.total_done)).size(17.0).strong());
+                    if done && v.phase == Phase::Finished {
+                        ui.label(
+                            RichText::new(self.t(K::CopiedDone))
+                                .size(11.5)
+                                .color(p.weak),
+                        );
+                    } else {
+                        ui.label(RichText::new(self.t(K::CopiedOf)).size(11.5).color(p.weak));
+                        ui.label(
+                            RichText::new(size_str(v.total_size))
+                                .size(13.0)
+                                .strong()
+                                .color(p.text.gamma_multiply(0.9)),
+                        );
+                    }
                 });
                 total_bar(ui, v.frac, p.track);
 

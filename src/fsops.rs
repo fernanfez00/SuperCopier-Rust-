@@ -60,6 +60,13 @@ pub fn volume_name(path: &Path) -> String {
     imp::volume_name(path)
 }
 
+/// Nombre legible de la unidad que contiene `path`: «YUNI 2 (G:)», «Disco local (C:)» o, si no tiene
+/// etiqueta, «G:». Para rutas de red devuelve `\\\\servidor\\recurso`. Puede tardar en unidades lentas
+/// o de red: no llamarlo desde el hilo de la interfaz.
+pub fn drive_display_name(path: &Path) -> String {
+    imp::drive_display_name(path)
+}
+
 /// Borra un fichero quitando antes el atributo de solo lectura.
 pub fn delete_file(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
@@ -186,9 +193,9 @@ mod imp {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BusTypeUsb, CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
-        GetVolumePathNameW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
-        FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        GetVolumeInformationW, GetVolumePathNameW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAG_WRITE_THROUGH,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{
         PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
@@ -421,6 +428,41 @@ mod imp {
         }
     }
 
+    /// «ETIQUETA (G:)» / «G:» / `\\servidor\recurso`.
+    pub fn drive_display_name(path: &Path) -> String {
+        let root = volume_name(path); // p. ej. `G:\` o `\\servidor\recurso\`
+        let trimmed = root.trim_end_matches('\\').to_string();
+        let mut label = vec![0u16; 261];
+        let w = wide(Path::new(&root));
+        // SAFETY: cadena NUL-terminada y búferes propios con su longitud.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                w.as_ptr(),
+                label.as_mut_ptr(),
+                label.len() as u32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            )
+        };
+        let name = if ok != 0 {
+            let n = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+            String::from_utf16_lossy(&label[..n])
+        } else {
+            String::new()
+        };
+        if trimmed.starts_with("\\\\") {
+            return trimmed; // recurso de red
+        }
+        if name.trim().is_empty() {
+            trimmed
+        } else {
+            format!("{} ({})", name.trim(), trimmed)
+        }
+    }
+
     pub fn set_process_priority(class: u32) -> io::Result<()> {
         // SAFETY: GetCurrentProcess devuelve un pseudo-handle siempre válido.
         let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
@@ -513,6 +555,17 @@ mod imp {
             .last()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
+    }
+
+    pub fn drive_display_name(path: &Path) -> String {
+        // Solo para vistas previas de la interfaz fuera de Windows: usa el nombre de la carpeta de
+        // destino como si fuera la etiqueta de la unidad.
+        if std::env::var_os("SC2_FAKE_DRIVE").is_some() {
+            if let Some(n) = path.file_name() {
+                return n.to_string_lossy().into_owned();
+            }
+        }
+        volume_name(path)
     }
 
     pub fn set_process_priority(_class: u32) -> io::Result<()> {

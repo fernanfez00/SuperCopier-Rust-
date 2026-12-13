@@ -44,6 +44,18 @@ píldoras **Desde → A**, tarjeta con la barra del archivo en curso (con tirado
 reglas* y *Gráfica de velocidad*. Hay tema oscuro (por defecto), claro y del sistema; en Ajustes se puede usar la barra
 de título de Windows en lugar de la propia.
 
+
+### Copias al mismo destino (como en el SuperCopier2 original)
+
+Si ya hay una copia en marcha (o en cola) hacia **la misma carpeta de destino** y del mismo tipo (copiar o mover), los
+archivos nuevos —los que arrastres, pegues, añadas con «Nueva copia» o intercepte el Explorador— **se añaden a su lista
+de copia** en vez de abrir otra copia. Aparece el aviso «Añadido a la cola de la copia en curso hacia YUNI 2 (G:)» y la
+lista, el total y el tiempo restante se actualizan. Un destino distinto abre una copia aparte (se ven como pestañas
+con el nombre de la unidad y su % total).
+
+La cabecera muestra el **nombre de la unidad de destino** (etiqueta y letra, p. ej. «YUNI 2 (G:)») y el **% total**:
+«51% • Copiando a YUNI 2 (G:)». En la tarjeta, el total copiado aparece en grande («1.35 GB copiados de 3.68 GB»).
+
 ### Uso desde el Explorador (sustituto del «secuestro» de copias del original)
 
 Windows no permite que un programa sin extensión de shell sustituya la copia nativa del Explorador, así que

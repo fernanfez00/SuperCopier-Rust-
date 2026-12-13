@@ -229,6 +229,15 @@ strings! {
     TotalWord => "{} en total", "{} total";
     FileXofY => "Archivo {} de {}", "File {} of {}";
     InlineRemaining => "{} restante", "{} remaining";
+    CopiedOf => "copiados de", "copied of";
+    CopiedDone => "copiados", "copied";
+    AddedToQueue => "Añadido a la cola de la copia en curso hacia {}", "Added to the queue of the running copy to {}";
+    StatCopyingTo => "Copiando a {}", "Copying to {}";
+    StatMovingTo => "Moviendo a {}", "Moving to {}";
+    StatDoneIn => "Completado en {}", "Completed on {}";
+    StatCancelledOn => "Cancelado ({})", "Cancelled ({})";
+    StatQueuedFor => "En cola para {}", "Queued for {}";
+    StatPreparing => "Preparando {}…", "Preparing {}…";
     Minimize => "Minimizar", "Minimize";
     NewShort => "Nueva", "New";
     PausedBadge => "PAUSADO", "PAUSED";

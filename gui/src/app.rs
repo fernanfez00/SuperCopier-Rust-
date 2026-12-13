@@ -69,6 +69,7 @@ pub(crate) struct View {
     title: String,
     src_label: String,
     dest: PathBuf,
+    dest_label: String,
     phase: Phase,
     paused: bool,
     listing_dir: String,
@@ -392,9 +393,34 @@ impl App {
             is_move,
             list_file: None,
         };
-        self.mgr.add(spec, &self.settings.cfg);
+        let added = self.mgr.add_or_merge(spec, &self.settings.cfg);
         let w = self.worker_cfg();
         self.mgr.pump(self.settings.max_parallel, &w);
+        match added {
+            Added::New(id) => {
+                // no se le quita la vista a la copia que está en marcha
+                let current_active = self
+                    .selected
+                    .and_then(|s| self.mgr.jobs.iter().find(|j| j.id == s))
+                    .map(|j| !is_done(j))
+                    .unwrap_or(false);
+                if !current_active {
+                    self.selected = Some(id);
+                }
+            }
+            Added::Merged(id) => {
+                self.selected = Some(id);
+                let drive = self
+                    .mgr
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .map(|j| j.shared.lock().dest_label.clone())
+                    .unwrap_or_default();
+                let m = fill(self.t(K::AddedToQueue), &drive);
+                self.toast(m, OK);
+            }
+        }
     }
 
     fn paste_into(&mut self, ctx: &egui::Context, dest: PathBuf) {
@@ -1530,7 +1556,7 @@ impl App {
         }
         let p = palette(ctx.global_style().visuals.dark_mode);
         egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(Align2::CENTER_TOP, [0.0, 44.0])
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -34.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 for t in self.toasts.iter().rev().take(4) {

@@ -99,6 +99,14 @@ pub struct ListNotice {
     pub error: Option<String>,
 }
 
+/// Órdenes pendientes para el hilo de copia. Al terminar se *cierra*: a partir de ahí ya no
+/// acepta nada y quien quiera añadir archivos debe crear una copia nueva.
+#[derive(Default)]
+pub struct CmdQueue {
+    pub items: Vec<QueueCmd>,
+    pub closed: bool,
+}
+
 /// Estado visible para la interfaz.
 #[derive(Debug)]
 pub struct Inner {
@@ -126,6 +134,8 @@ pub struct Inner {
     pub speed_hist: VecDeque<f32>,
     pub peak_speed: f64,
     pub notices: Vec<ListNotice>,
+    /// Nombre de la unidad de destino («YUNI 2 (G:)»).
+    pub dest_label: String,
 }
 
 pub struct Shared {
@@ -136,7 +146,7 @@ pub struct Shared {
     pub skip: AtomicBool,
     /// Quitar esta copia de la lista al terminar sin errores.
     pub auto_close: AtomicBool,
-    pub cmds: Mutex<Vec<QueueCmd>>,
+    pub cmds: Mutex<CmdQueue>,
     pub policies: Mutex<Policies>,
     pub inner: Mutex<Inner>,
     pub cv: Condvar,
@@ -148,7 +158,7 @@ impl Shared {
         Shared {
             skip: AtomicBool::new(false),
             auto_close: AtomicBool::new(false),
-            cmds: Mutex::new(Vec::new()),
+            cmds: Mutex::new(CmdQueue::default()),
             policies: Mutex::new(Policies {
                 collision: cfg.collision_action,
                 error: cfg.copy_error_action,
@@ -178,6 +188,7 @@ impl Shared {
                 summary: None,
                 speed_hist: VecDeque::new(),
                 peak_speed: 0.0,
+                dest_label: String::new(),
                 notices: Vec::new(),
             }),
             cv: Condvar::new(),
@@ -199,10 +210,17 @@ impl Shared {
 
     /// Encola una orden de edición de la cola (la aplica el hilo de copia).
     pub fn send(&self, cmd: QueueCmd) {
-        self.cmds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(cmd);
+        let _ = self.try_send(cmd);
+    }
+
+    /// Como `send`, pero devuelve `false` si la copia ya terminó y no puede aceptar más.
+    pub fn try_send(&self, cmd: QueueCmd) -> bool {
+        let mut g = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return false;
+        }
+        g.items.push(cmd);
+        true
     }
 
     pub fn policies(&self) -> Policies {
@@ -363,7 +381,7 @@ impl CopyEvents for GuiEvents {
 
     fn take_commands(&mut self) -> Vec<QueueCmd> {
         let mut g = self.shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *g)
+        std::mem::take(&mut g.items)
     }
 
     fn skip_current(&mut self) -> bool {
@@ -444,13 +462,47 @@ pub struct WorkerCfg {
     pub repaint: Repaint,
 }
 
+/// Etiqueta de unidad sin tocar el disco (hasta que el hilo de trabajo obtiene la real).
+pub fn fallback_drive_label(dest: &Path) -> String {
+    use std::path::Component;
+    match dest.components().next() {
+        Some(Component::Prefix(p)) => p.as_os_str().to_string_lossy().into_owned(),
+        _ => dest.to_string_lossy().into_owned(),
+    }
+}
+
 pub fn new_job(id: u64, spec: JobSpec, cfg: &Config) -> Job {
+    let shared = Arc::new(Shared::new(cfg));
+    shared.lock().dest_label = fallback_drive_label(&spec.dest);
     Job {
         id,
         spec,
-        shared: Arc::new(Shared::new(cfg)),
+        shared,
         started: false,
     }
+}
+
+/// ¿Dos carpetas de destino son la misma? (sin distinguir mayúsculas ni `\`/`/` finales en Windows)
+pub fn same_dest(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let s = p.to_string_lossy();
+        let s = s.trim_end_matches(['\\', '/']);
+        if cfg!(windows) {
+            s.replace('/', "\\").to_lowercase()
+        } else {
+            s.to_string()
+        }
+    }
+    norm(a) == norm(b)
+}
+
+/// Resultado de pedir una copia nueva.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    /// Se creó una copia nueva.
+    New(u64),
+    /// Los archivos se añadieron a la cola de una copia ya existente con el mismo destino.
+    Merged(u64),
 }
 
 /// Lanza el hilo de trabajo.
@@ -480,6 +532,13 @@ fn run_job(shared: Arc<Shared>, spec: JobSpec, w: WorkerCfg) {
         g.started = Some(Instant::now());
     }
     (w.repaint)();
+
+    // nombre de la unidad de destino; puede tardar (USB, red), por eso se hace aquí y no en la interfaz
+    if spec.list_file.is_none() {
+        let label = supercopier::fsops::drive_display_name(&spec.dest);
+        shared.lock().dest_label = label;
+        (w.repaint)();
+    }
 
     let events = GuiEvents {
         shared: shared.clone(),
@@ -535,7 +594,25 @@ fn run_job(shared: Arc<Shared>, spec: JobSpec, w: WorkerCfg) {
     }
     (w.repaint)();
 
-    let summary = copier.run();
+    let mut summary = copier.run();
+    // Archivos añadidos mientras terminaba la copia (mismo destino): se atienden antes de cerrar la cola.
+    loop {
+        let cmds = {
+            let mut g = shared.cmds.lock().unwrap_or_else(|e| e.into_inner());
+            if g.items.is_empty() || summary.cancelled {
+                g.closed = true;
+                break;
+            }
+            std::mem::take(&mut g.items)
+        };
+        for c in cmds {
+            copier.apply(c, false);
+        }
+        if copier.file_list.is_empty() {
+            continue;
+        }
+        summary = copier.run();
+    }
     {
         let mut g = shared.lock();
         g.total_done = g.total_size;
@@ -612,6 +689,38 @@ impl JobManager {
         let id = self.next_id;
         self.jobs.push(new_job(id, spec, cfg));
         id
+    }
+
+    /// Como en el SuperCopier2 original: si ya hay una copia sin terminar hacia el **mismo destino**
+    /// (y del mismo tipo, copiar o mover), los archivos nuevos se añaden a su cola en vez de abrir
+    /// otra copia.
+    pub fn add_or_merge(&mut self, spec: JobSpec, cfg: &Config) -> Added {
+        if spec.list_file.is_none() {
+            if let Some(j) = self.jobs.iter_mut().find(|j| {
+                j.spec.list_file.is_none()
+                    && j.spec.is_move == spec.is_move
+                    && same_dest(&j.spec.dest, &spec.dest)
+                    && !is_done(j)
+            }) {
+                if !j.started {
+                    for s in &spec.sources {
+                        if !j.spec.sources.contains(s) {
+                            j.spec.sources.push(s.clone());
+                        }
+                    }
+                    return Added::Merged(j.id);
+                }
+                let cmd = QueueCmd::Add {
+                    sources: spec.sources.clone(),
+                    dest: j.spec.dest.clone(),
+                };
+                if j.shared.try_send(cmd) {
+                    return Added::Merged(j.id);
+                }
+                // la cola ya se cerró (justo terminó): se crea una copia nueva
+            }
+        }
+        Added::New(self.add(spec, cfg))
     }
 
     pub fn running(&self) -> usize {
@@ -879,5 +988,160 @@ mod tests {
     fn durations() {
         assert_eq!(format_duration(Duration::from_secs(65)), "01:05");
         assert_eq!(format_duration(Duration::from_secs(3_725)), "1:02:05");
+    }
+
+    fn slow_cfg(kb: i32) -> Config {
+        Config {
+            throttle_enabled: true,
+            throttle_speed_limit: kb,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn same_destination_merges_into_the_running_copy() {
+        let d = tmp("merge_running");
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("a.bin"), vec![1u8; 600_000]).unwrap();
+        fs::write(d.join("b.bin"), vec![2u8; 50_000]).unwrap();
+        fs::write(d.join("c.bin"), vec![3u8; 50_000]).unwrap();
+
+        let cfg = slow_cfg(300); // ~2 s para a.bin: da tiempo a añadir
+        let mut m = JobManager::default();
+        let spec = |f: &str| JobSpec {
+            sources: vec![d.join(f)],
+            dest: d.join("dst"),
+            is_move: false,
+            list_file: None,
+        };
+        let first = m.add_or_merge(spec("a.bin"), &cfg);
+        assert!(matches!(first, Added::New(_)));
+        m.pump(1, &wcfg(cfg.clone()));
+        // se espera a que esté copiando
+        let t0 = Instant::now();
+        while m.jobs[0].shared.lock().phase != Phase::Copying {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+        // mismo destino (con y sin barra final): se suman a la cola de la misma copia
+        let second = m.add_or_merge(spec("b.bin"), &cfg);
+        let mut sp = spec("c.bin");
+        sp.dest = PathBuf::from(format!("{}/", d.join("dst").display()));
+        let third = m.add_or_merge(sp, &cfg);
+        let id = m.jobs[0].id;
+        assert_eq!(second, Added::Merged(id));
+        assert_eq!(third, Added::Merged(id));
+        assert_eq!(m.jobs.len(), 1, "no se abren copias nuevas");
+
+        m.jobs[0].shared.throttle_on.store(false, Ordering::Relaxed); // acabar rápido
+        wait_done(&m.jobs[0]);
+        for f in ["a.bin", "b.bin", "c.bin"] {
+            assert!(d.join("dst").join(f).exists(), "falta {f}");
+        }
+        assert_eq!(m.jobs[0].shared.lock().files_done, 3);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn different_destination_or_mode_or_finished_do_not_merge() {
+        let d = tmp("merge_not");
+        fs::create_dir_all(d.join("dst1")).unwrap();
+        fs::create_dir_all(d.join("dst2")).unwrap();
+        fs::write(d.join("a.bin"), vec![1u8; 400_000]).unwrap();
+        fs::write(d.join("b.bin"), b"b").unwrap();
+
+        let cfg = slow_cfg(200);
+        let mut m = JobManager::default();
+        let mk = |dst: &str, mv: bool| JobSpec {
+            sources: vec![d.join("b.bin")],
+            dest: d.join(dst),
+            is_move: mv,
+            list_file: None,
+        };
+        let a = m.add_or_merge(
+            JobSpec {
+                sources: vec![d.join("a.bin")],
+                dest: d.join("dst1"),
+                is_move: false,
+                list_file: None,
+            },
+            &cfg,
+        );
+        assert!(matches!(a, Added::New(_)));
+        assert!(
+            matches!(m.add_or_merge(mk("dst2", false), &cfg), Added::New(_)),
+            "otro destino"
+        );
+        assert!(
+            matches!(m.add_or_merge(mk("dst1", true), &cfg), Added::New(_)),
+            "mover no se mezcla con copiar"
+        );
+        assert_eq!(m.jobs.len(), 3);
+
+        // una copia terminada no admite más archivos
+        for j in &m.jobs {
+            j.shared.request_cancel();
+        }
+        m.pump(3, &wcfg(cfg.clone()));
+        for j in &m.jobs {
+            wait_done(j);
+        }
+        assert!(matches!(
+            m.add_or_merge(mk("dst1", false), &cfg),
+            Added::New(_)
+        ));
+        assert_eq!(m.jobs.len(), 4);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn queued_job_absorbs_sources_before_starting() {
+        let d = tmp("merge_queued");
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("a.bin"), b"a").unwrap();
+        fs::write(d.join("b.bin"), b"b").unwrap();
+        let cfg = Config::default();
+        let mut m = JobManager::default();
+        let mk = |f: &str| JobSpec {
+            sources: vec![d.join(f)],
+            dest: d.join("dst"),
+            is_move: false,
+            list_file: None,
+        };
+        m.add_or_merge(mk("a.bin"), &cfg);
+        let r = m.add_or_merge(mk("b.bin"), &cfg);
+        assert!(matches!(r, Added::Merged(_)));
+        assert_eq!(m.jobs.len(), 1);
+        assert_eq!(m.jobs[0].spec.sources.len(), 2);
+        m.pump(1, &wcfg(cfg));
+        wait_done(&m.jobs[0]);
+        assert!(d.join("dst/a.bin").exists() && d.join("dst/b.bin").exists());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn drive_label_is_known_while_copying() {
+        let d = tmp("label");
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("a.bin"), b"a").unwrap();
+        let cfg = Config::default();
+        let mut m = JobManager::default();
+        m.add(
+            JobSpec {
+                sources: vec![d.join("a.bin")],
+                dest: d.join("dst"),
+                is_move: false,
+                list_file: None,
+            },
+            &cfg,
+        );
+        assert!(
+            !m.jobs[0].shared.lock().dest_label.is_empty(),
+            "etiqueta provisional desde el principio"
+        );
+        m.pump(1, &wcfg(cfg));
+        wait_done(&m.jobs[0]);
+        assert!(!m.jobs[0].shared.lock().dest_label.is_empty());
+        let _ = fs::remove_dir_all(d);
     }
 }
